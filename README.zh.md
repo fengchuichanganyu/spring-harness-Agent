@@ -477,3 +477,6 @@ curl "http://localhost:8080/chat/rag?message=文档中提到了哪些向量数�
 - **用户认证与多租户**：登录、用户隔离、基于角色的访问控制
 - **插件系统**：无需改代码即可热插拔工具/技能
 - **流式任务输出**：长时任务执行的实时流式输出（当前为轮询模式）
+
+## 相关文章
+- [Spring AI Alibaba Agent Runtime：五个真实工程问题与取舍](https://erishen.cn/spring_harness/)

@@ -477,3 +477,6 @@ Models switched through `.env`'s `DASHSCOPE_MODEL` / Agnes configuration. Full l
 - **User authentication & multi-tenant**: Login, user isolation, role-based access control
 - **Plugin system**: Hot-pluggable tools/skills without code changes
 - **Streaming task output**: Real-time streaming for long-running task execution (currently polling-based)
+
+## Related Articles
+- [An Agent Runtime Built on Spring AI Alibaba: Five Real Engineering Problems and Trade-offs](https://erishen.cn/spring_harness-en/)
