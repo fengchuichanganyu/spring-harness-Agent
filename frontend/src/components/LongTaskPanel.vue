@@ -164,7 +164,7 @@ async function submitTask() {
   submitting.value = true
   try {
     const params = new URLSearchParams({ type: taskType.value, message: msg })
-    const model = taskModel.value.trim() || 'agnes-2.0-flash'
+    const model = taskModel.value.trim() || 'qwen-plus'
     params.set('model', model)
     const res = await fetch(`/api/tasks?${params}`, { method: 'POST' })
     if (res.ok) {

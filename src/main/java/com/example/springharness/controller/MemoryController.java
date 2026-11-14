@@ -39,6 +39,26 @@ public class MemoryController {
         return result;
     }
 
+    /** Add a preference or research goal without paying for automatic LLM extraction. */
+    @PostMapping
+    public MemoryItem remember(@RequestBody Map<String, String> body) {
+        if (body == null) throw new IllegalArgumentException("Memory body is required");
+        return memoryService.remember(body.get("category"), body.get("content"));
+    }
+
+    @GetMapping("/search")
+    public List<MemoryItem> search(@RequestParam String query,
+                                   @RequestParam(defaultValue = "3") int topK) {
+        if (topK < 1 || topK > 3) throw new IllegalArgumentException("topK must be 1..3");
+        return memoryService.retrieve(query, topK);
+    }
+
+    /** Repair missing/stale Qdrant points from SQLite; existing points are not re-embedded. */
+    @PostMapping("/reindex")
+    public Map<String, Object> reindex() {
+        return Map.of("reindexed", memoryService.reindexMissing());
+    }
+
     /** 开关记忆 */
     @PostMapping("/toggle")
     public Map<String, Object> toggle(@RequestBody(required = false) Map<String, Object> body) {

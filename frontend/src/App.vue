@@ -1,22 +1,24 @@
-<template>
+﻿<template>
   <div class="app">
     <!-- 左侧会话列表 -->
-    <aside class="sidebar">
+    <aside v-if="!sidebarCollapsed" class="sidebar">
       <SessionList
         :sessions="sessions"
         :currentSessionId="currentSessionId"
         @create="createSession"
         @switch="switchSession"
         @delete="deleteSession"
+        @rename="renameSession"
       />
     </aside>
 
     <!-- 主内容区 -->
     <div class="main-content-wrapper">
     <header>
+      <button class="header-btn" @click="sidebarCollapsed = !sidebarCollapsed" aria-label="切换会话侧边栏">☰</button>
       <div class="logo">AI</div>
-      <h1>Spring Harness</h1>
-      <span class="model">AI Agent 框架 · Spring AI + Vue 3</span>
+      <h1>智能科研 Agent</h1>
+      <span class="model">论文检索 · 原文证据 · 工具调用</span>
       <div class="header-actions">
         <button class="header-btn" @click="exportChat" title="导出聊天记录为 Markdown">导出</button>
         <button class="header-btn" @click="showPrivacy = true" title="隐私与数据管理（GDPR）">隐私</button>
@@ -24,19 +26,24 @@
       </div>
     </header>
 
-    <!-- 模式切换 -->
+    <!-- 统一入口；原有模式保留在高级功能中 -->
     <div class="mode-switch">
       <div class="mode-row">
         <div class="mode-buttons">
-          <button :class="{ active: mode === 'chat' }" @click="mode = 'chat'">普通对话</button>
-          <button :class="{ active: mode === 'rag' }" @click="mode = 'rag'">RAG 知识库</button>
-          <button :class="{ active: mode === 'agent' }" @click="mode = 'agent'">ReAct Agent</button>
-          <button :class="{ active: mode === 'pse' }" @click="mode = 'pse'">PSE 协作</button>
-          <button :class="{ active: mode === 'task' }" @click="mode = 'task'">长时任务</button>
+          <button :class="{ active: mode === 'unified' }" @click="mode = 'unified'">智能科研 Agent</button>
+          <details v-if="false" class="advanced-modes">
+            <summary>高级功能</summary>
+            <button :class="{ active: mode === 'chat' }" @click="mode = 'chat'">普通对话</button>
+            <button :class="{ active: mode === 'rag' }" @click="mode = 'rag'">RAG 知识库</button>
+            <button :class="{ active: mode === 'research' }" @click="mode = 'research'">科研分析</button>
+            <button :class="{ active: mode === 'agent' }" @click="mode = 'agent'">ReAct Agent</button>
+            <button :class="{ active: mode === 'pse' }" @click="mode = 'pse'">PSE 协作</button>
+            <button :class="{ active: mode === 'task' }" @click="mode = 'task'">长时任务</button>
+          </details>
         </div>
         <div class="model-select-wrap">
           <select v-model="selectedModel" class="model-select" title="选择模型（仅显示已启用的模型）">
-            <option value="">默认 (agnes-2.0-flash)</option>
+            <option value="">默认 (qwen-plus)</option>
             <option v-for="m in models" :key="m.id" :value="m.id" :title="m.description">
               {{ m.id }}（{{ m.vendor }}）
             </option>
@@ -47,7 +54,6 @@
       <div v-if="modeHint" class="mode-hint">{{ modeHint }}</div>
     </div>
 
-    <!-- RAG 文档管理面板（仅 RAG 模式显示） -->
     <RagPanel v-if="mode === 'rag'" />
 
     <!-- 模型参数设置（仅普通对话模式显示） -->
@@ -55,10 +61,20 @@
 
     <div class="content-wrapper">
     <!-- 长时任务模式：后台异步任务管理面板 -->
-    <LongTaskPanel v-if="mode === 'task'" />
+    <ResearchPanel v-if="mode === 'research'" />
+    <LongTaskPanel v-else-if="mode === 'task'" />
 
     <div v-else class="main-content">
     <MessageList :messages="messages" ref="messageListRef" @regenerate="regenerate" />
+    <div v-if="mode === 'unified' && scopeConfirmationRequired" role="alert" class="scope-confirmation">
+      旧会话的“本轮不使用论文”可能是旧默认值，请确认本会话的论文范围。确认前继续保持不使用论文。
+      <button type="button" @click="setPaperScope('AUTO')">自动使用可用论文</button>
+      <button type="button" @click="setPaperScope('NONE')">继续不使用论文</button>
+      <span>也可以在下方勾选论文，改为仅使用所选论文。</span>
+    </div>
+    <RagPanel v-if="mode === 'unified'" selection-mode :selected-ids="selectedDocIds" :scope-mode="paperScope"
+              :session-id="currentSessionId" @selection-change="setPaperSelection"
+              @scope-change="setPaperScope" @upload-complete="onPaperUploaded" />
 
     <InputArea
       v-model="input"
@@ -66,6 +82,7 @@
       :loading="loading"
       :hint="hintText"
       :mode="mode"
+      :show-examples="mode !== 'unified'"
       @send="sendMessage"
       @stop="stopGeneration"
       ref="inputAreaRef"
@@ -73,7 +90,7 @@
     </div>
 
     <!-- 右侧 Runtime 面板：工具列表 + MCP 状态 -->
-    <RuntimePanel />
+    <RuntimePanel v-if="mode !== 'unified'" />
     </div>
 
     <!-- 模型管理浮层 -->
@@ -97,6 +114,12 @@
 import { ref, computed, onMounted, watch } from 'vue'
 import RuntimePanel from './components/RuntimePanel.vue'
 import RagPanel from './components/RagPanel.vue'
+import { resolvePaperScope, requestPaperScopeFields, applyUploadedPaper, confirmSessionScope } from './utils/paperScope'
+import { createMessageId, createRequestId } from './utils/ids'
+import { createRequestTracker } from './utils/requestLifecycle'
+import { buildExecutionSummary } from './utils/executionSummary'
+import { markInterruptedToolCalls } from './utils/messageStats'
+import ResearchPanel from './components/ResearchPanel.vue'
 import InputArea from './components/InputArea.vue'
 import MessageList from './components/MessageList.vue'
 import ModelSettings from './components/ModelSettings.vue'
@@ -106,38 +129,92 @@ import ModelManager from './components/ModelManager.vue'
 import PrivacyPanel from './components/PrivacyPanel.vue'
 import { useSessions } from './composables/useSessions.js'
 
-// 多会话管理
-const {
-  sessions,
-  currentSessionId,
-  currentMessages,
-  createSession,
-  switchSession,
-  deleteSession,
-  clearCurrentSession
-} = useSessions()
+const mode = ref('unified')
+const sidebarCollapsed = ref(false)
 
-// 为了兼容现有代码，用 messages 引用 currentMessages
-const messages = currentMessages
+// 各模式使用独立会话；旧 localStorage 历史只在普通对话中保留。
+const sessionStores = {
+  unified: useSessions('unified'),
+  chat: useSessions('legacy'),
+  rag: useSessions('rag'),
+  research: useSessions('research'),
+  agent: useSessions('agent'),
+  pse: useSessions('pse'),
+  task: useSessions('task')
+}
+const activeSessions = computed(() => sessionStores[mode.value] || sessionStores.unified)
+const sessions = computed(() => activeSessions.value.sessions.value)
+const currentSessionId = computed(() => activeSessions.value.currentSessionId.value)
+const messages = computed(() => activeSessions.value.currentMessages.value)
+const createSession = () => { if (requestTracker.activeRequest) stopGeneration(); activeSessions.value.createSession() }
+const switchSession = id => { if (requestTracker.activeRequest) stopGeneration(); activeSessions.value.switchSession(id) }
+const deleteSession = id => { if (requestTracker.activeRequest && id === currentSessionId.value) stopGeneration(); activeSessions.value.deleteSession(id) }
+const renameSession = (id, title) => activeSessions.value.renameSession(id, title)
+const clearCurrentSession = () => activeSessions.value.clearCurrentSession()
 
 // localStorage 键名
 const STORAGE_MODEL_KEY = 'spring-harness-selected-model'
 const STORAGE_MODE_KEY = 'spring-harness-mode'
 
-const mode = ref(localStorage.getItem(STORAGE_MODE_KEY) || 'chat')
+const selectedDocIds = ref([...(activeSessions.value.currentSession.value?.docIds || [])])
+const paperScope = ref(activeSessions.value.currentSession.value?.paperScope
+  || (selectedDocIds.value.length ? 'SELECTED' : 'AUTO'))
+const scopeConfirmationRequired = computed(() => activeSessions.value.currentSession.value?.scopeNeedsConfirmation === true)
+function setPaperSelection({ sessionId, ids, expectedIds }) {
+  const session = activeSessions.value.sessions.value.find(item => item.id === sessionId)
+  if (!session) return
+  if (expectedIds && (session.docIds || []).join('|') !== expectedIds.join('|')) return
+  const nextScope = ids.length ? 'SELECTED' : 'NONE'
+  confirmSessionScope(session, nextScope, ids)
+  if (sessionId === currentSessionId.value) {
+    selectedDocIds.value = [...session.docIds]
+    paperScope.value = nextScope
+  }
+}
+function setPaperScope(scope) {
+  const session = activeSessions.value.currentSession.value
+  if (!session) return
+  confirmSessionScope(session, scope, selectedDocIds.value)
+  paperScope.value = scope
+  selectedDocIds.value = [...session.docIds]
+}
+function onPaperUploaded({ sessionId, docId, retrievable }) {
+  if (!retrievable || !docId) return
+  const session = activeSessions.value.sessions.value.find(item => item.id === sessionId)
+  if (!session) return
+  const next = applyUploadedPaper(activeSessions.value.sessions.value, sessionId, docId)
+  if (next) {
+    if (sessionId === currentSessionId.value) selectedDocIds.value = [...next]
+  }
+}
+watch(currentSessionId, () => {
+  selectedDocIds.value = [...(activeSessions.value.currentSession.value?.docIds || [])]
+  paperScope.value = activeSessions.value.currentSession.value?.paperScope
+    || (selectedDocIds.value.length ? 'SELECTED' : 'AUTO')
+})
+watch(selectedDocIds, ids => {
+  if (activeSessions.value.currentSession.value) activeSessions.value.currentSession.value.docIds = [...ids]
+}, { deep: true })
+watch(paperScope, scope => {
+  if (activeSessions.value.currentSession.value) activeSessions.value.currentSession.value.paperScope = scope
+})
 const input = ref('')
 const loading = ref(false)
 const messageListRef = ref(null)
 const inputAreaRef = ref(null)
 
-// 停止生成：AbortController
-let abortController = null
-// 最后一条用户消息（用于重新生成）
-const lastUserMessage = ref('')
+// One active request at a time. Each request owns its controller; a late
+// finisher can only clear the request that is still active.
+const requestTracker = createRequestTracker({
+  onChange: value => { loading.value = value }
+})
+// Re-generation always reads the active session, never a message from another session.
+const lastUserMessage = computed(() => [...messages.value].reverse().find(msg => msg.role === 'user')?.content || '')
 
 // 模型选择（/models 只返回已启用的模型）
 const models = ref([])
-const selectedModel = ref(localStorage.getItem(STORAGE_MODEL_KEY) || 'agnes-2.0-flash')
+const storedModel = localStorage.getItem(STORAGE_MODEL_KEY)
+const selectedModel = ref(storedModel && storedModel !== 'agnes-2.0-flash' ? storedModel : 'qwen-plus')
 const showModelManager = ref(false)
 const showPrivacy = ref(false)
 
@@ -169,6 +246,7 @@ async function loadModels() {
 }
 
 const placeholder = computed(() => {
+  if (mode.value === 'unified') return '直接提问；可选论文作为检索范围，Agent 按需调用本地检索或 arXiv 搜索'
   if (mode.value === 'agent') return 'ReAct Agent：试试「现在几点？然后算123×456」「查苹果股价再算买100股多少钱」'
   if (mode.value === 'pse') return 'PSE 多 Agent：试试「帮我调研苹果公司并分析投资价值」「计算今天买100股特斯拉需要多少钱」'
   if (mode.value === 'rag') return 'RAG 模式：基于上传的文档提问，如「Spring AI 支持哪些向量库」'
@@ -228,6 +306,7 @@ function clearChat() {
 }
 
 const hintText = computed(() => {
+  if (mode.value === 'unified') return '直接提问；可选论文作为检索范围，Agent 按需调用本地检索或 arXiv 搜索'
   if (mode.value === 'agent') return 'ReAct 模式 · 多轮推理+工具调用 · 思考→行动→观察→再思考'
   if (mode.value === 'pse') return 'PSE 模式 · 三角色协作 · Planner 规划→Specialist 执行→Evaluator 独立评审'
   if (mode.value === 'rag') return 'RAG 模式 · 检索增强生成 · 向量检索 + Rerank 重排序 + LLM 生成'
@@ -236,6 +315,7 @@ const hintText = computed(() => {
 })
 
 const modeHint = computed(() => {
+  if (mode.value === 'research') return '选择两篇已上传的 PDF，检索原文并生成带页码和 chunkId 的对比报告'
   if (mode.value === 'agent') return 'ReAct 多轮推理：思考→调用工具→观察→再思考，支持复杂任务多步分解'
   if (mode.value === 'pse') return 'PSE 三角色协作：Planner 规划分解 → Specialist 执行 → Evaluator 独立评审'
   if (mode.value === 'rag') return '上传文档后，基于知识库内容回答问题'
@@ -252,24 +332,26 @@ onMounted(() => {
 
 /** 停止当前生成 */
 function stopGeneration() {
-  if (abortController) {
-    abortController.abort()
-    abortController = null
+  const request = requestTracker.cancelActive()
+  if (request && request.mode === 'unified') {
+    fetch(`/api/assistant/agent/cancel/${request.requestId}`, { method: 'POST' }).catch(() => {})
   }
-  loading.value = false
 }
 
 // ==================== 重新生成 ====================
 
 /** 重新生成上一条回答 */
 function regenerate() {
-  if (loading.value || !lastUserMessage.value) return
-  // 移除最后一条 AI 消息
+  if (requestTracker.activeRequest || !lastUserMessage.value) return
+  const question = lastUserMessage.value
+  // Replace the previous turn so it is not duplicated in the model history.
   if (messages.value.length > 0 && messages.value[messages.value.length - 1].role === 'ai') {
     messages.value.pop()
   }
-  // 重新发送
-  input.value = lastUserMessage.value
+  if (messages.value.length > 0 && messages.value[messages.value.length - 1].role === 'user') {
+    messages.value.pop()
+  }
+  input.value = question
   sendMessage()
 }
 
@@ -295,7 +377,7 @@ function scrollToBottom() {
 
 // 构建 model 查询参数（选中模型时附加到 URL）
 function modelParam() {
-  let params = selectedModel.value ? '&model=' + encodeURIComponent(selectedModel.value) : ''
+  let params = '&model=' + encodeURIComponent(selectedModel.value || 'qwen-plus')
   // 添加模型参数（仅普通对话模式）
   if (mode.value === 'chat' && modelSettings.value) {
     params += '&temperature=' + modelSettings.value.temperature
@@ -310,17 +392,14 @@ function modelParam() {
 
 async function sendMessage() {
   const text = input.value.trim()
-  if (!text || loading.value) return
+  if (!text || requestTracker.activeRequest) return
 
-  // 创建新的 AbortController
-  abortController = new AbortController()
-  lastUserMessage.value = text
-
-  loading.value = true
-  messages.value.push({ role: 'user', content: text })
+  const request = requestTracker.begin(createRequestId(), new AbortController(), { mode: mode.value })
+  messages.value.push({ role: 'user', content: text, id: createMessageId() })
   input.value = ''
 
   let aiMsg = {
+    id: createMessageId(),
     role: 'ai',
     content: '',
     error: false,
@@ -336,50 +415,82 @@ async function sendMessage() {
     pseStatus: '',
     // Token 统计
     tokenUsage: null,
-    llmCallCount: 0
+    llmCallCount: 0,
+    executionSummary: null
   }
+  aiMsg.unified = mode.value === 'unified'
+  aiMsg.trace = []
+  aiMsg.evidence = []
+  aiMsg.agentStatus = '等待响应'
   messages.value.push(aiMsg)
   // 关键：push 到响应式数组后，重新获取 Proxy 引用，否则修改原始对象不会触发视图更新
   aiMsg = messages.value[messages.value.length - 1]
   scrollToBottom()
 
   try {
-    if (mode.value === 'agent') {
-      await sendAgent(text, aiMsg)
+    if (mode.value === 'unified') {
+      await sendUnified(text, aiMsg, request)
+    } else if (mode.value === 'agent') {
+      await sendAgent(text, aiMsg, request)
     } else if (mode.value === 'pse') {
-      await sendPse(text, aiMsg)
+      await sendPse(text, aiMsg, request)
     } else if (mode.value === 'rag') {
-      await sendRag(text, aiMsg)
+      await sendRag(text, aiMsg, request)
     } else {
-      await sendStream(text, aiMsg)
+      await sendStream(text, aiMsg, request)
     }
     if (!aiMsg.content && !aiMsg.error) {
       aiMsg.content = '(无返回内容)'
     }
   } catch (err) {
     if (err.name === 'AbortError') {
-      // 用户主动停止
+      // 用户主动停止：未完成的工具调用记为中断，不计成功或失败
+      markInterruptedToolCalls(aiMsg.trace)
       aiMsg.content = aiMsg.content || '(已停止生成)'
+      aiMsg.agentStatus = '已停止'
     } else {
       aiMsg.error = true
+      aiMsg.agentStatus = '执行失败'
+      // A request-level failure is not proof that the running tool itself failed.
+      markInterruptedToolCalls(aiMsg.trace)
       if (err.message === 'Failed to fetch' || err.name === 'TypeError') {
-        aiMsg.content = '无法连接到后端服务（端口 8080）。\n请确认后端已启动：运行 make dev 可同时启动前后端。'
+        aiMsg.content = '无法连接后端服务。请检查 Vite 代理配置和 Spring Boot 健康状态。'
       } else {
         aiMsg.content = '请求失败：' + err.message
       }
     }
   } finally {
-    loading.value = false
-    abortController = null
-    inputAreaRef.value?.focus()
+    // Only the request that is still active may clear shared state.
+    if (requestTracker.finish(request)) inputAreaRef.value?.focus()
   }
 }
 
+async function sendUnified(text, aiMsg, request) {
+  const scopeAtSend = paperScope.value
+  const idsAtSend = [...selectedDocIds.value]
+  const sessionAtSend = currentSessionId.value
+  const history = messages.value.slice(0, -2).slice(-10)
+    .filter(item => item.content && (item.role === 'user' || item.role === 'ai'))
+    .map(item => ({ role: item.role === 'ai' ? 'assistant' : 'user',
+      content: item.content.length <= 2000 ? item.content
+        : item.content.slice(0, 1200) + '\n[中间内容省略，历史不是本轮证据]\n' + item.content.slice(-750) }))
+  // Resolve before the first network await. Later UI changes cannot alter this turn.
+  const resourcesResponse = await fetch('/rag/papers/resources', { signal: request.controller.signal })
+  if (!resourcesResponse.ok) throw new Error('无法确认论文资源范围：HTTP ' + resourcesResponse.status)
+  const resources = await resourcesResponse.json()
+  const scopeSnapshot = resolvePaperScope(scopeAtSend, idsAtSend, resources)
+  if (currentSessionId.value !== sessionAtSend) throw new Error('发送期间已切换会话，请在当前会话重新发送')
+  return sendAgent(text, aiMsg, request, '/api/assistant/agent/stream', {
+    method: 'POST',
+    body: { question: text, ...requestPaperScopeFields(scopeSnapshot),
+      model: selectedModel.value, history }
+  })
+}
 // RAG 模式：非流式，基于知识库检索增强
-async function sendRag(text, aiMsg) {
-  const response = await fetch('/chat/rag?message=' + encodeURIComponent(text) + modelParam(), { 
+async function sendRag(text, aiMsg, request) {
+  const response = await fetch('/chat/rag?message=' + encodeURIComponent(text) + modelParam(), {
     method: 'GET',
-    signal: abortController?.signal
+    signal: request.controller.signal
   })
   if (!response.ok) {
     const errText = await response.text()
@@ -391,26 +502,30 @@ async function sendRag(text, aiMsg) {
 }
 
 // ReAct Agent 模式：SSE 流式输出，实时展示思考过程和工具调用
-async function sendAgent(text, aiMsg) {
+async function sendAgent(text, aiMsg, request, scopedUrl = null, requestOptions = {}) {
   aiMsg.reactSteps = []
   aiMsg.iterations = 0
   aiMsg.currentThought = ''
   aiMsg.currentToolCalls = []
 
-  const response = await fetch('/chat/agent/react/stream?message=' + encodeURIComponent(text) + modelParam(), {
-    method: 'GET',
-    headers: { Accept: 'text/event-stream' },
-    signal: abortController?.signal
+  const response = await fetch(scopedUrl || '/chat/agent/react/stream?message=' + encodeURIComponent(text) + modelParam(), {
+    method: requestOptions.method || 'GET',
+    headers: { Accept: 'text/event-stream', ...(requestOptions.body ? { 'Content-Type': 'application/json' } : {}), 'X-Request-Id': request.requestId },
+    body: requestOptions.body ? JSON.stringify(requestOptions.body) : undefined,
+    signal: request.controller.signal
   })
   if (!response.ok) {
     const errText = await response.text()
-    throw new Error('HTTP ' + response.status + ' - ' + errText.substring(0, 200))
+    let details = errText
+    try { details = JSON.parse(errText).error || errText } catch { /* HTTP text */ }
+    throw new Error('HTTP ' + response.status + ' - ' + details.substring(0, 200))
   }
 
   const reader = response.body.getReader()
   const decoder = new TextDecoder()
   let buffer = ''
   let finalAnswer = ''
+  let completed = false
   let allSteps = []
 
   while (true) {
@@ -437,14 +552,31 @@ async function sendAgent(text, aiMsg) {
         const data = JSON.parse(dataLines.join('\n'))
         const type = data.type
 
-        if (type === 'thinking') {
-          if (data.content) {
-            aiMsg.currentThought = data.content
-          }
+        if (type === 'intent') {
+          aiMsg.intent = data.content
+          if (aiMsg.unified) aiMsg.agentStatus = data.content === 'GENERAL_CONCEPT'
+            ? '知识解释，无需调用工具'
+            : data.content === 'EXTERNAL_PAPER_SEARCH' ? '正在准备外部文献搜索'
+              : data.content === 'MEMORY_QUERY' ? '正在读取长期记忆'
+                : data.content === 'MEMORY_SAVE' ? '正在保存长期记忆' : '正在分析问题'
+        } else if (type === 'scope') {
+          aiMsg.paperScopeSnapshot = data.scope || null
+        } else if (type === 'thinking') {
+          if (aiMsg.unified) aiMsg.agentStatus = aiMsg.intent === 'GENERAL_CONCEPT'
+            ? '知识解释，无需调用工具' : aiMsg.trace.length
+              ? '正在整合证据并生成回答' : '正在分析问题'
+          else if (data.content) aiMsg.currentThought = data.content
           aiMsg.iterations = data.iteration
         } else if (type === 'tool_call') {
           if (data.toolCall && data.toolCall.name) {
+            if (aiMsg.unified) aiMsg.agentStatus = data.toolCall.name === 'search_papers'
+              ? '正在检索本地论文' : data.toolCall.name === 'remember'
+                ? '正在保存长期记忆' : data.toolCall.name === 'recall_memory'
+                  ? '正在读取长期记忆' : '正在调用外部论文搜索'
+            if (aiMsg.unified) aiMsg.trace.push({ callId: data.toolCall.callId,
+              name: data.toolCall.name, status: 'running', output: '' })
             aiMsg.currentToolCalls.push({
+              callId: data.toolCall.callId,
               name: data.toolCall.name,
               input: data.toolCall.input,
               output: null,
@@ -454,12 +586,26 @@ async function sendAgent(text, aiMsg) {
           }
         } else if (type === 'tool_result') {
           if (data.toolCall && data.toolCall.name) {
+            if (aiMsg.unified) aiMsg.agentStatus = '工具执行完成'
+            if (aiMsg.unified) {
+              const trace = aiMsg.trace.findLast(item => item.status === 'running' &&
+                (data.toolCall.callId ? item.callId === data.toolCall.callId : item.name === data.toolCall.name))
+              if (trace) Object.assign(trace, { status: 'done', output: data.toolCall.output, durationMs: data.toolCall.durationMs })
+            }
             const lastCall = aiMsg.currentToolCalls[aiMsg.currentToolCalls.length - 1]
-            if (lastCall && lastCall.name === data.toolCall.name && lastCall.status === 'running') {
+            if (lastCall && lastCall.status === 'running' &&
+                (data.toolCall.callId ? lastCall.callId === data.toolCall.callId : lastCall.name === data.toolCall.name)) {
               lastCall.output = data.toolCall.output
               lastCall.durationMs = data.toolCall.durationMs
               lastCall.status = 'done'
             }
+          }
+        } else if (type === 'tool_error') {
+          if (aiMsg.unified) {
+            aiMsg.agentStatus = '工具执行失败'
+            const trace = aiMsg.trace.findLast(item => item.status === 'running' &&
+              (data.toolCall?.callId ? item.callId === data.toolCall.callId : item.name === data.toolCall?.name))
+            if (trace) Object.assign(trace, { status: 'failed', output: data.toolCall.output, durationMs: data.toolCall.durationMs })
           }
         } else if (type === 'step') {
           if (data.step) {
@@ -471,18 +617,40 @@ async function sendAgent(text, aiMsg) {
         } else if (type === 'answer') {
           finalAnswer = data.content || ''
           aiMsg.content = finalAnswer
+          if (aiMsg.unified) aiMsg.agentStatus = data.sourceVerification?.requestedExternalSourceMissing
+            ? '外部检索未取得可核实结果'
+            : data.researchStatus
+            ? '研究任务已结束，结果见报告状态'
+            : aiMsg.intent === 'GENERAL_CONCEPT' ? '知识解释完成，无需调用工具'
+              : data.citationSourceVerified ? '回答完成，引用来源已校验' : '回答完成'
+          if (aiMsg.unified) {
+            aiMsg.evidence = data.evidence || []
+            aiMsg.externalEvidence = data.externalEvidence || []
+            aiMsg.sourceVerification = data.sourceVerification || null
+            aiMsg.execution = data.execution || null
+            aiMsg.executionSummary = buildExecutionSummary(data.execution, aiMsg.evidence)
+            aiMsg.citationSourceVerified = data.citationSourceVerified === true
+            aiMsg.researchStatus = data.researchStatus || null
+            aiMsg.tokenUsage = data.tokenUsage || null
+            aiMsg.llmCallCount = data.llmCallCount || 0
+          }
           // 最终回答只作为内容展示，不放入步骤列表（避免重复）
         } else if (type === 'done') {
+          completed = true
           aiMsg.iterations = allSteps.length
         } else if (type === 'error') {
+          if (aiMsg.unified) aiMsg.agentStatus = '执行失败'
           throw new Error(data.content || 'Agent 执行出错')
         }
       } catch (e) {
+        if (aiMsg.unified) throw e
         console.error('解析 SSE 事件失败', e, dataLines.join('\n'))
       }
     }
     scrollToBottom()
   }
+
+  if (aiMsg.unified && !completed) throw new Error('连接中断，回答尚未完成。请重试。')
 
   if (!finalAnswer && allSteps.length > 0) {
     const lastStep = allSteps[allSteps.length - 1]
@@ -495,7 +663,7 @@ async function sendAgent(text, aiMsg) {
 }
 
 // PSE 多 Agent 协作模式：SSE 流式输出，实时展示 Planner规划/Specialist执行/Evaluator评审
-async function sendPse(text, aiMsg) {
+async function sendPse(text, aiMsg, request) {
   aiMsg.pseSteps = []
   aiMsg.pseTasks = []
   aiMsg.pseStatus = 'running'
@@ -503,7 +671,7 @@ async function sendPse(text, aiMsg) {
   const response = await fetch('/chat/pse/stream?message=' + encodeURIComponent(text) + modelParam(), {
     method: 'GET',
     headers: { Accept: 'text/event-stream' },
-    signal: abortController?.signal
+    signal: request.controller.signal
   })
   if (!response.ok) {
     const errText = await response.text()
@@ -573,11 +741,11 @@ async function sendPse(text, aiMsg) {
 }
 
 // 普通对话模式：SSE 流式输出
-async function sendStream(text, aiMsg) {
+async function sendStream(text, aiMsg, request) {
   const response = await fetch('/chat/stream?message=' + encodeURIComponent(text) + modelParam() + historyParam(), {
     method: 'GET',
     headers: { Accept: 'text/event-stream' },
-    signal: abortController?.signal
+    signal: request.controller.signal
   })
   if (!response.ok) {
     const errText = await response.text()
@@ -708,6 +876,10 @@ header h1 { font-size: 16px; color: #1f2937; }
   gap: 8px;
   flex-wrap: wrap;
 }
+.advanced-modes { position: relative; align-self: center; font-size: 13px; color: #475569; }
+.advanced-modes summary { cursor: pointer; padding: 6px 10px; }
+.advanced-modes[open] { display: flex; flex-wrap: wrap; gap: 6px; }
+.selection-hint { padding: 5px 24px; background: #f8f9fb; color: #475569; font-size: 12px; }
 .mode-switch button {
   background: #fff;
   color: #6b7280;
@@ -776,6 +948,12 @@ header h1 { font-size: 16px; color: #1f2937; }
   flex-direction: column;
   min-width: 0;
   overflow: hidden;
+}
+@media (max-width: 720px) {
+  .sidebar { width: min(78vw, 260px); position: absolute; z-index: 20; box-shadow: 8px 0 24px #0002; }
+  header { padding: 10px 12px; }
+  header .model { display: none; }
+  .main-content-wrapper { min-width: 0; }
 }
 
 </style>

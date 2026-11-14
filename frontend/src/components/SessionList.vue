@@ -7,9 +7,10 @@
     </button>
 
     <!-- 会话列表 -->
+    <input v-model="query" class="session-search" placeholder="搜索对话" aria-label="搜索历史对话" />
     <div class="sessions">
       <div
-        v-for="session in sessions"
+        v-for="session in filteredSessions"
         :key="session.id"
         class="session-item"
         :class="{ active: session.id === currentSessionId }"
@@ -20,6 +21,7 @@
           <div class="session-title" :title="session.title">{{ session.title }}</div>
           <div class="session-time">{{ formatTime(session.updatedAt) }}</div>
         </div>
+        <button class="delete-btn" @click.stop="rename(session)" title="重命名会话">✎</button>
         <button
           class="delete-btn"
           @click.stop="$emit('delete', session.id)"
@@ -38,7 +40,8 @@
 </template>
 
 <script setup>
-defineProps({
+import { ref, computed } from 'vue'
+const props = defineProps({
   sessions: {
     type: Array,
     default: () => []
@@ -49,7 +52,15 @@ defineProps({
   }
 })
 
-defineEmits(['create', 'switch', 'delete'])
+const emit = defineEmits(['create', 'switch', 'delete', 'rename'])
+const query = ref('')
+const filteredSessions = computed(() => props.sessions.filter(s =>
+  !query.value || s.title.toLowerCase().includes(query.value.trim().toLowerCase()) ||
+  s.messages?.some(m => m.content?.toLowerCase().includes(query.value.trim().toLowerCase()))))
+function rename(session) {
+  const title = prompt('会话名称', session.title)?.trim()
+  if (title) emit('rename', session.id, title.slice(0, 80))
+}
 
 /** 格式化时间 */
 function formatTime(timestamp) {
@@ -116,6 +127,8 @@ function formatTime(timestamp) {
   overflow-y: auto;
   padding: 0 8px;
 }
+.session-search { margin: 0 12px 10px; padding: 9px 10px; border: 1px solid #dce2ea; border-radius: 8px; background: #fff; outline: none; }
+.session-search:focus { border-color: #4a6cf7; }
 
 .session-item {
   display: flex;

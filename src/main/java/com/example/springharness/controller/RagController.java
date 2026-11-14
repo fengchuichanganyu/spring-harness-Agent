@@ -52,6 +52,11 @@ public class RagController {
         return ragService.listDocuments();
     }
 
+    @GetMapping("/papers/resources")
+    public List<RagService.PaperResource> listPaperResources() {
+        return ragService.listPaperResources();
+    }
+
     /**
      * 删除文档及其所有向量块。
      */

@@ -4,9 +4,11 @@
  * 隐私保护：会话自动过期清理（默认 30 天），存储溢出时提示用户
  */
 import { ref, computed, watch } from 'vue'
+import { normalizeSessionScope, SESSION_SCOPE_SCHEMA } from '../utils/paperScope.js'
+import { ensureMessageIds } from '../utils/ids.js'
 
-const STORAGE_KEY = 'spring-harness-sessions'
-const CURRENT_KEY = 'spring-harness-current-session'
+const LEGACY_STORAGE_KEY = 'spring-harness-sessions'
+const LEGACY_CURRENT_KEY = 'spring-harness-current-session'
 
 /** 会话过期时间（毫秒），默认 30 天。可通过 window.SESSION_EXPIRY_DAYS 覆盖 */
 const EXPIRY_DAYS = window.SESSION_EXPIRY_DAYS || 30
@@ -17,18 +19,15 @@ function generateId() {
   return 'session-' + Date.now() + '-' + Math.random().toString(36).substr(2, 9)
 }
 
-/** 默认欢迎消息 */
+/** 新会话从空白开始，示例和说明由输入区域负责展示。 */
 function defaultMessages() {
-  return [{
-    role: 'ai',
-    content: '你好！我是 **Spring Harness** 的 AI 助手。\n\n可切换模式：\n• 普通对话：流式输出 + 多轮上下文\n• RAG 知识库：上传文档后基于内容问答\n• ReAct Agent：自动识别意图调用工具\n• PSE 协作：Planner-Specialist-Evaluator 三角色协作\n• 长时任务：后台执行、可追踪 token 消耗'
-  }]
+  return []
 }
 
 /** 从 localStorage 加载会话，并自动清理过期会话 */
-function loadSessions() {
+function loadSessions(storageKey, scope) {
   try {
-    const saved = localStorage.getItem(STORAGE_KEY)
+    const saved = localStorage.getItem(storageKey)
     if (saved) {
       const sessions = JSON.parse(saved)
       if (Array.isArray(sessions) && sessions.length > 0) {
@@ -43,7 +42,14 @@ function loadSessions() {
           console.info(`[隐私保护] 已自动清理 ${expiredCount} 个超过 ${EXPIRY_DAYS} 天未更新的会话`)
         }
         if (valid.length > 0) {
-          return valid
+          const prepared = valid.map(session => ({
+            ...session,
+            messages: ensureMessageIds(
+              Array.isArray(session.messages) ? session.messages : [],
+              session.id
+            )
+          }))
+          return scope === 'unified' ? prepared.map(normalizeSessionScope) : prepared
         }
       }
     }
@@ -55,6 +61,10 @@ function loadSessions() {
     id: generateId(),
     title: '新对话',
     messages: defaultMessages(),
+    paperScope: 'AUTO',
+    scopeSchemaVersion: SESSION_SCOPE_SCHEMA,
+    scopeSource: 'default',
+    scopeNeedsConfirmation: false,
     createdAt: Date.now(),
     updatedAt: Date.now()
   }
@@ -62,9 +72,9 @@ function loadSessions() {
 }
 
 /** 从 localStorage 加载当前会话 ID */
-function loadCurrentSessionId(sessions) {
+function loadCurrentSessionId(sessions, currentKey) {
   try {
-    const saved = localStorage.getItem(CURRENT_KEY)
+    const saved = localStorage.getItem(currentKey)
     if (saved && sessions.find(s => s.id === saved)) {
       return saved
     }
@@ -72,10 +82,13 @@ function loadCurrentSessionId(sessions) {
   return sessions[0]?.id
 }
 
-export function useSessions() {
+export function useSessions(scope = 'legacy') {
+  const storageKey = scope === 'legacy' ? LEGACY_STORAGE_KEY : `spring-harness-sessions-${scope}`
+  const currentKey = scope === 'legacy' ? LEGACY_CURRENT_KEY : `spring-harness-current-session-${scope}`
   // ==================== 状态 ====================
-  const sessions = ref(loadSessions())
-  const currentSessionId = ref(loadCurrentSessionId(sessions.value))
+  const sessions = ref(loadSessions(storageKey, scope))
+  const currentSessionId = ref(loadCurrentSessionId(sessions.value, currentKey))
+  let quotaWarningShown = false
 
   // ==================== 计算属性 ====================
   const currentSession = computed(() => {
@@ -107,6 +120,10 @@ export function useSessions() {
       id: generateId(),
       title: '新对话',
       messages: defaultMessages(),
+      paperScope: 'AUTO',
+      scopeSchemaVersion: SESSION_SCOPE_SCHEMA,
+      scopeSource: 'default',
+      scopeNeedsConfirmation: false,
       createdAt: Date.now(),
       updatedAt: Date.now()
     }
@@ -163,34 +180,44 @@ export function useSessions() {
   /** 保存到 localStorage */
   function saveSessions() {
     try {
+      for (const session of sessions.value) {
+        if (session.title === '新对话') {
+          const first = session.messages.find(m => m.role === 'user' && m.content)
+          if (first) session.title = first.content.slice(0, 24) + (first.content.length > 24 ? '…' : '')
+        }
+      }
       // 简化消息，只保存必要字段
       const simplified = sessions.value.map(s => ({
         ...s,
         messages: s.messages.map(m => ({
+          id: m.id || '',
           role: m.role,
           content: m.content,
           error: m.error || false,
           tokenUsage: m.tokenUsage || null,
           llmCallCount: m.llmCallCount || 0
+          ,executionSummary: m.executionSummary || null
+          ,unified: m.unified || false
+          ,trace: m.trace || []
+          ,evidence: m.evidence || []
+          ,verified: m.verified ?? null
+          ,citationSourceVerified: m.citationSourceVerified ?? null
+          ,researchStatus: m.researchStatus || null
+          ,paperScopeSnapshot: m.paperScopeSnapshot || null
+          ,sourceVerification: m.sourceVerification || null
         }))
       }))
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(simplified))
-      localStorage.setItem(CURRENT_KEY, currentSessionId.value)
+      localStorage.setItem(storageKey, JSON.stringify(simplified))
+      localStorage.setItem(currentKey, currentSessionId.value)
+      quotaWarningShown = false
     } catch (e) {
       console.error('保存会话失败', e)
       if (e.name === 'QuotaExceededError') {
-        // 存储溢出，先尝试删除最旧的会话
-        if (sessions.value.length > 1) {
-          const oldest = [...sessions.value].sort((a, b) =>
-            (a.updatedAt || 0) - (b.updatedAt || 0)
-          )[0]
-          console.warn(`[存储溢出] 自动删除最旧会话: ${oldest.title}`)
-          deleteSession(oldest.id)
-          saveSessions()
-        } else {
-          // 只有一个会话，提示用户手动清理
-          console.error('[存储溢出] localStorage 已满，无法保存聊天记录。请删除旧会话或清理浏览器存储。')
-          alert('浏览器存储空间已满，聊天记录将无法保存。\n\n建议：\n1. 删除不需要的旧会话\n2. 或在浏览器设置中清理本站点存储\n\n当前会话数量：' + sessions.value.length)
+        // Storage pressure must never silently delete a user's prior conversation.
+        console.error('[存储溢出] localStorage 已满；当前变更未保存，历史会话仍保留。')
+        if (!quotaWarningShown) {
+          quotaWarningShown = true
+          alert('浏览器存储空间已满，当前聊天记录可能无法在刷新后恢复。请先导出重要会话，再手动删除不需要的会话。')
         }
       }
     }

@@ -7,6 +7,8 @@ import org.springframework.ai.tool.ToolCallback;
 import org.springframework.ai.tool.ToolCallbackProvider;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.boot.context.event.ApplicationReadyEvent;
+import org.springframework.context.event.EventListener;
 import org.springframework.stereotype.Component;
 
 import java.io.IOException;
@@ -86,6 +88,16 @@ public class McpToolProvider implements ToolProvider {
         }
     }
 
+    @EventListener(ApplicationReadyEvent.class)
+    public void verifyResearchTools() {
+        if (mcpEnabled) {
+            List<ToolCallback> tools = getTools(); // invokes MCP tools/list
+            if (tools.stream().noneMatch(t -> t.getToolDefinition().name().contains("arxiv_search_papers"))) {
+                throw new IllegalStateException("arXiv MCP search tool was not discovered");
+            }
+        }
+    }
+
     @Override
     public List<ToolCallback> getTools() {
         if (!mcpEnabled) {
@@ -94,14 +106,17 @@ public class McpToolProvider implements ToolProvider {
 
         ToolCallbackProvider provider = mcpToolCallbackProvider.getIfAvailable();
         if (provider == null) {
-            log.warn("MCP 已启用但未找到 ToolCallbackProvider Bean，请检查 MCP 服务器配置");
-            return List.of();
+            throw new IllegalStateException("MCP is enabled but no ToolCallbackProvider is available");
         }
 
-        ToolCallback[] callbacks = provider.getToolCallbacks();
+        ToolCallback[] callbacks;
+        try {
+            callbacks = provider.getToolCallbacks();
+        } catch (RuntimeException e) {
+            throw new IllegalStateException("MCP tools/list failed; check the arXiv server connection", e);
+        }
         if (callbacks == null || callbacks.length == 0) {
-            log.info("MCP 已连接但暂无可用工具");
-            return List.of();
+            throw new IllegalStateException("MCP connected but no allowed tools were discovered");
         }
 
         List<ToolCallback> tools = Arrays.asList(callbacks);

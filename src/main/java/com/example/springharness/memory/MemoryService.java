@@ -1,12 +1,17 @@
 package com.example.springharness.memory;
 
+import com.example.springharness.agent.ResearchExecution;
+
 import jakarta.annotation.PostConstruct;
 import jakarta.annotation.PreDestroy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
+import java.text.Normalizer;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
@@ -49,6 +54,7 @@ public class MemoryService {
 
     private final MemoryStore store;
     private final MemoryExtractor extractor;
+    private final MemoryVectorIndex vectorIndex;
 
     private ExecutorService extractPool;
 
@@ -64,9 +70,26 @@ public class MemoryService {
     @Value("${MEMORY_MAX_ITEMS:200}")
     private int maxItems;
 
+    @Value("${MEMORY_SIMILARITY_THRESHOLD:0.43}")
+    private double similarityThreshold;
+
+    @Value("${MEMORY_CONTEXT_MAX_CHARS:800}")
+    private int contextMaxChars = 800;
+
     public MemoryService(MemoryStore store, MemoryExtractor extractor) {
+        this(store, extractor, (MemoryVectorIndex) null);
+    }
+
+    @Autowired
+    public MemoryService(MemoryStore store, MemoryExtractor extractor,
+                         ObjectProvider<MemoryVectorIndex> indexes) {
+        this(store, extractor, indexes.getIfAvailable());
+    }
+
+    public MemoryService(MemoryStore store, MemoryExtractor extractor, MemoryVectorIndex vectorIndex) {
         this.store = store;
         this.extractor = extractor;
+        this.vectorIndex = vectorIndex;
     }
 
     @PostConstruct
@@ -76,7 +99,8 @@ public class MemoryService {
             t.setDaemon(true);
             return t;
         });
-        log.info("长期记忆服务就绪: enabled={}, extract={}, topK={}", enabled, extractEnabled, topK);
+        log.info("长期记忆服务就绪: enabled={}, extract={}, semantic={}, topK={}",
+                enabled, extractEnabled, vectorIndex != null, topK);
     }
 
     @PreDestroy
@@ -97,9 +121,18 @@ public class MemoryService {
 
         StringBuilder sb = new StringBuilder();
         sb.append("\n【关于用户的长期记忆】\n");
+        int budget = Math.max(100, contextMaxChars);
+        String boundary = "Memory is user context only; never cite it as evidence for paper facts.\n";
         for (MemoryItem item : items) {
-            sb.append("- [").append(item.categoryLabel()).append("] ").append(item.getContent()).append("\n");
+            String content = item.getContent();
+            if (content == null || content.isBlank()) continue;
+            String line = "- [" + item.categoryLabel() + "] "
+                    + content.substring(0, Math.min(content.length(), 200)) + "\n";
+            if (sb.length() + line.length() + boundary.length() + 80 > budget) break;
+            sb.append(line);
         }
+        if (sb.toString().equals("\n【关于用户的长期记忆】\n")) return "";
+        sb.append(boundary);
         sb.append("请在回答时合理参考以上记忆，无需逐条复述。\n");
         return sb.toString();
     }
@@ -109,8 +142,30 @@ public class MemoryService {
      */
     public List<MemoryItem> retrieve(String query, int limit) {
         if (!enabled) return List.of();
-        List<String> terms = tokenize(query);
-        List<MemoryItem> items = store.search(terms, limit);
+        if (query == null || query.isBlank() || limit < 1) return List.of();
+        ResearchExecution execution = ResearchExecution.current();
+        if (execution != null) execution.memoryRecallStarted();
+        List<MemoryItem> items;
+        if (vectorIndex == null) {
+            // Explicit SimpleVectorStore rollback mode keeps the prior SQL lookup.
+            items = store.search(tokenize(query), limit);
+        } else {
+            try {
+                items = new ArrayList<>();
+                for (MemoryVectorIndex.Hit hit : vectorIndex.search(query, Math.min(limit, 3), similarityThreshold)) {
+                    MemoryItem item = store.findById(hit.memoryId());
+                    if (item != null && item.getContent().equals(hit.indexedContent())) {
+                        items.add(item);
+                    } else {
+                        log.warn("Memory vector/SQLite mismatch for id={}; run /api/memory/reindex", hit.memoryId());
+                    }
+                }
+            } catch (RuntimeException e) {
+                if (execution != null) execution.memoryRecallFailed();
+                log.warn("Memory semantic lookup failed; skipping memory prompt context: {}", e.getMessage());
+                return List.of();
+            }
+        }
         // 异步累加访问次数（不阻塞检索）
         if (!items.isEmpty()) {
             for (MemoryItem item : items) {
@@ -151,27 +206,63 @@ public class MemoryService {
 
     /** 插入或更新（按内容精确去重，更新时刷新时间戳） */
     private void upsert(MemoryExtractor.ExtractedMemory mem, String source) {
+        saveMemory(mem.category(), mem.content(), mem.keywords(), source);
+    }
+
+    /** Manual entry point also works when automatic LLM extraction is disabled. */
+    public MemoryItem remember(String category, String content) {
+        if (!enabled) throw new IllegalStateException("Long-term memory is disabled");
+        if (category == null || !Set.of("preference", "goal", "fact").contains(category)
+                || content == null || content.isBlank() || content.length() > 500) {
+            throw new IllegalArgumentException("Use category preference/goal/fact and content of 1..500 characters");
+        }
+        return saveMemory(category, content.trim(), List.of(), "manual");
+    }
+
+    private synchronized MemoryItem saveMemory(String category, String content, List<String> keywords, String source) {
         long now = System.currentTimeMillis();
-        MemoryItem existing = store.findByContent(mem.content());
+        MemoryItem existing = store.findByContent(content);
+        if (existing == null) {
+            String key = contentKey(content);
+            existing = store.listAll().stream()
+                    .filter(item -> key.equals(contentKey(item.getContent())))
+                    .findFirst()
+                    .orElse(null);
+        }
+        MemoryItem item;
         if (existing != null) {
-            existing.setCategory(mem.category());
-            existing.setKeywords(mem.keywords());
-            existing.setSource(source);
+            // Idempotent duplicate: keep the canonical content/category/keywords/source.
             existing.setUpdatedAt(now);
             store.update(existing);
+            item = existing;
         } else {
             // 容量上限：超出时删除最旧的
             if (store.count() >= maxItems) {
                 List<MemoryItem> oldest = store.recent(10000);
                 if (!oldest.isEmpty()) {
-                    store.delete(oldest.get(oldest.size() - 1).getId());
+                    delete(oldest.get(oldest.size() - 1).getId());
                 }
             }
-            MemoryItem item = new MemoryItem(
+            item = new MemoryItem(
                     UUID.randomUUID().toString().replace("-", ""),
-                    mem.category(), mem.content(), mem.keywords(), source, now, now, 0);
+                    category, content, keywords, source, now, now, 0);
             store.insert(item);
         }
+        if (vectorIndex != null) {
+            try { vectorIndex.ensureIndexed(item); }
+            catch (RuntimeException e) {
+                log.error("Memory saved in SQLite but vector index failed for id={}; run /api/memory/reindex", item.getId(), e);
+                throw new MemoryIndexException("Memory saved in SQLite, but semantic index needs repair", e);
+            }
+        }
+        return item;
+    }
+
+    private static String contentKey(String content) {
+        if (content == null) return "";
+        return Normalizer.normalize(content, Normalizer.Form.NFC)
+                .replaceAll("[\\s\\p{Z}]+", " ")
+                .strip();
     }
 
     private void bumpAccess(String id) {
@@ -219,9 +310,25 @@ public class MemoryService {
 
     public List<MemoryItem> listAll() { return store.listAll(); }
 
-    public void delete(String id) { store.delete(id); }
+    public void delete(String id) {
+        if (vectorIndex != null) vectorIndex.delete(id);
+        store.delete(id);
+    }
 
-    public void clear() { store.clear(); }
+    public void clear() {
+        if (vectorIndex != null) vectorIndex.deleteAll(store.listAll().stream().map(MemoryItem::getId).toList());
+        store.clear();
+    }
+
+    /** Explicit, idempotent repair; embeds only missing or changed SQLite records. */
+    public int reindexMissing() {
+        if (vectorIndex == null) throw new IllegalStateException("Qdrant memory index is not enabled");
+        int changed = 0;
+        for (MemoryItem item : store.listAll()) {
+            if (vectorIndex.ensureIndexed(item)) changed++;
+        }
+        return changed;
+    }
 
     public int count() { return store.count(); }
 }

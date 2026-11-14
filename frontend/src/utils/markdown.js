@@ -9,6 +9,8 @@ import { markedHighlight } from 'marked-highlight'
 import hljs from 'highlight.js/lib/core'
 import 'highlight.js/styles/github.css'
 import DOMPurify from 'dompurify'
+import { prepareMath } from './math.js'
+import 'katex/dist/katex.min.css'
 
 // 常用语言（覆盖 LLM 主要输出），按需注册
 import javascript from 'highlight.js/lib/languages/javascript'
@@ -98,8 +100,9 @@ export function renderMarkdown(content) {
   // 不规范加粗/斜体："*词*：" → "**词**："（LLM 常把加粗写成斜体格式，后面多一个星号）
   processed = processed.replace(/[*＊]([\u4e00-\u9fa5a-zA-Z0-9]{1,10})[*＊]([：:])/g, '**$1**$2')
   // marked 解析为 HTML 后，用 DOMPurify 消毒（移除 script、onerror、javascript: 等危险内容）
-  const rawHtml = marked.parse(processed)
-  return DOMPurify.sanitize(rawHtml, {
+  const math = prepareMath(processed)
+  const rawHtml = marked.parse(math.text)
+  const safeHtml = DOMPurify.sanitize(rawHtml, {
     // 允许的标签：marked 常用输出 + 代码高亮需要的标签
     ALLOWED_TAGS: [
       'a', 'b', 'blockquote', 'br', 'code', 'div', 'em', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6',
@@ -115,6 +118,8 @@ export function renderMarkdown(content) {
     FORBID_TAGS: ['script', 'style', 'iframe', 'object', 'embed', 'form', 'input', 'button', 'textarea', 'select', 'meta', 'link', 'base', 'canvas', 'svg', 'math'],
     // DOMPurify 默认已移除所有 on* 事件处理器和 javascript: 协议，无需显式列出
   })
+  // KaTeX HTML is generated with trust=false after the user Markdown was sanitized.
+  return math.restore(safeHtml)
 }
 
 /**

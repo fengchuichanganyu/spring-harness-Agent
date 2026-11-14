@@ -2,8 +2,12 @@ import { defineConfig } from 'vite'
 import vue from '@vitejs/plugin-vue'
 
 // Vite 开发服务器配置
-// 前端固定运行在 http://localhost:5174（strictPort 防止端口被占用时自动切换）
-// /chat 开头的请求代理到后端 Spring Boot http://localhost:8080
+// 本机演示默认前端 5175、后端 8081；SERVER_PORT 可同时覆盖代理目标。
+const backendPort = Number(process.env.SERVER_PORT || 8081)
+if (!Number.isInteger(backendPort) || backendPort < 1 || backendPort > 65535) {
+  throw new Error('SERVER_PORT must be an integer between 1 and 65535')
+}
+const backendTarget = `http://127.0.0.1:${backendPort}`
 export default defineConfig({
   plugins: [vue()],
   build: {
@@ -20,24 +24,25 @@ export default defineConfig({
     }
   },
   server: {
-    port: 5174,
+    host: '127.0.0.1',
+    port: 5175,
     strictPort: true,
     proxy: {
       '/chat': {
-        target: 'http://localhost:8080',
+        target: backendTarget,
         changeOrigin: true,
         ws: true
       },
       '/rag': {
-        target: 'http://localhost:8080',
+        target: backendTarget,
         changeOrigin: true
       },
       '/models': {
-        target: 'http://localhost:8080',
+        target: backendTarget,
         changeOrigin: true
       },
       '/api': {
-        target: 'http://localhost:8080',
+        target: backendTarget,
         changeOrigin: true
       }
     }

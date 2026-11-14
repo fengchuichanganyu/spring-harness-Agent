@@ -24,7 +24,7 @@
       </div>
 
       <!-- ReAct 流式实时状态 -->
-      <div v-if="(msg.currentThought || (msg.currentToolCalls && msg.currentToolCalls.length)) && msg.role === 'ai'" class="react-live">
+      <div v-if="!msg.unified && (msg.currentThought || (msg.currentToolCalls && msg.currentToolCalls.length)) && msg.role === 'ai'" class="react-live">
         <div class="react-live-title">
           <span class="live-dot"></span>
           <span>第 {{ msg.iterations || 1 }} 轮 · 进行中</span>
@@ -39,7 +39,7 @@
       </div>
 
       <!-- ReAct 多轮步骤 -->
-      <div v-if="msg.reactSteps && msg.reactSteps.length" class="react-steps">
+      <div v-if="!msg.unified && msg.reactSteps && msg.reactSteps.length" class="react-steps">
         <div class="react-steps-title">
           <span class="dot"></span>ReAct 推理过程 · 共 {{ msg.iterations }} 轮
         </div>
@@ -58,14 +58,63 @@
         </div>
       </div>
 
+      <details v-if="msg.unified && msg.role === 'ai'" class="unified-trace">
+        <summary>{{ msg.agentStatus || '执行过程' }} · {{ formatToolTotals(toolSummary) }} · 本地已核实引用 {{ msg.evidence?.length || 0 }} 条</summary>
+        <p v-if="msg.execution">向量查询 {{ msg.execution.vectorQueries }} 次 · 原始候选 {{ msg.execution.vectorCandidates }} 条 · 元数据与原文映射后 {{ msg.execution.vectorAccepted ?? '未记录' }} 条 · 本地有效片段 {{ msg.execution.localEvidenceFragments }} 条 · Rerank {{ msg.execution.rerankCalls }} 次（失败或回退 {{ msg.execution.rerankFailures }} 次） · MCP 成功 {{ msg.execution.tools?.arxiv_search_papers?.succeeded || 0 }} 次 · 记忆语义召回 {{ msg.execution.memoryRecallCalls }} 次（失败 {{ msg.execution.memoryRecallFailures }} 次） · 记忆工具查询 {{ msg.execution.tools?.memory_search?.succeeded || 0 }} 次 · 记忆写入 {{ msg.execution.tools?.memory_save?.succeeded || 0 }} 次</p>
+        <p v-if="msg.executionSummary">执行摘要：{{ formatExecutionSummary(msg.executionSummary) }}</p>
+        <p v-if="msg.execution?.diagnostics">模型调用成功 {{ msg.execution.diagnostics.modelCallsSucceeded }} / 失败 {{ msg.execution.diagnostics.modelCallsFailed }}；向量查询成功 {{ msg.execution.diagnostics.vectorQueriesSucceeded }} / 失败 {{ msg.execution.diagnostics.vectorQueriesFailed }}；docId 过滤后 {{ msg.execution.diagnostics.vectorDocIdAccepted }} 条；工具缓存命中 {{ msg.execution.diagnostics.toolCacheHits }} 次；Rerank 返回 {{ msg.execution.diagnostics.rerankReturned }} 条、可用 {{ msg.execution.diagnostics.rerankUsable }} 条；MCP 发现 {{ msg.execution.diagnostics.mcpDiscovery?.status || 'unavailable' }}，解析论文 {{ msg.execution.diagnostics.mcpPapersParsed }} 篇、其中摘要 {{ msg.execution.diagnostics.mcpAbstractsParsed }} 篇，全文 {{ msg.execution.diagnostics.mcpFullTextStatus }}；工具结果加入上下文 {{ msg.execution.diagnostics.toolResponsesAttached }} 次 / 失败 {{ msg.execution.diagnostics.toolResponsesAttachFailed }} 次。</p>
+        <p v-if="msg.execution?.diagnostics?.mcpDiscovery?.toolNames?.length">MCP 工具：{{ msg.execution.diagnostics.mcpDiscovery.toolNames.join('、') }}；参数字段：{{ JSON.stringify(msg.execution.diagnostics.mcpDiscovery.schemaFields) }}</p>
+        <p v-if="msg.execution?.diagnostics?.rerankFallbackReasons && Object.keys(msg.execution.diagnostics.rerankFallbackReasons).length">Rerank 回退：{{ JSON.stringify(msg.execution.diagnostics.rerankFallbackReasons) }}</p>
+        <p v-if="msg.routeReason">{{ msg.routeReason }}</p>
+        <p v-for="call in msg.execution?.diagnostics?.toolCalls || []" :key="call.callId">{{ call.name }} · 调用 {{ call.callId }} · 回调 {{ call.callbackStatus }} · 结果回填 {{ call.responseAttachStatus }}<span v-if="call.failureType"> · {{ call.failureType }}</span></p>
+        <div v-for="(item, index) in msg.trace" :key="index" class="unified-trace-item">
+          <strong>{{ item.name }}</strong> · {{ item.status === 'running' ? '执行中' : item.status === 'interrupted' ? '未完成' : item.status === 'failed' ? '失败' : '已执行' }}
+          <span v-if="item.durationMs"> · {{ item.durationMs }} ms</span>
+          <p v-if="item.output">{{ String(item.output).slice(0, 250) }}</p>
+        </div>
+      </details>
+
       <!-- 最终答案 -->
-      <div ref="bubbleRef" class="bubble" :class="{ error: msg.error, 'md-content': msg.role === 'ai' }">
-        <span v-if="msg.content && msg.role === 'ai'" v-html="renderMarkdown(msg.content)"></span>
+      <p v-if="msg.unified && msg.sourceVerification?.requestedExternalSourceMissing" class="unified-trace" role="status">
+        以下回答没有本轮 MCP 论文来源支持，不属于已检索论文结果。
+      </p>
+      <div ref="bubbleRef" class="bubble" :class="{ error: msg.error, 'md-content': msg.role === 'ai' }" @click="openCitation">
+        <span v-if="msg.content && msg.role === 'ai'" v-html="renderAnswer(msg.content)"></span>
         <span v-else-if="msg.content">{{ msg.content }}</span>
         <span v-else-if="msg.role === 'ai' && !msg.error" class="typing">
           <span></span><span></span><span></span>
         </span>
       </div>
+
+      <details v-if="msg.unified && msg.evidence?.length" ref="evidenceDetails" class="unified-trace">
+        <summary>来源证据 · {{ msg.evidence.length }} 条{{ msg.citationSourceVerified === true || msg.verified === true ? ' · 引用来源已校验' : '' }}（不代表结论正确）</summary>
+        <div v-for="item in msg.evidence" :key="item.chunkId" :id="`evidence-${item.chunkId}`" class="unified-trace-item">
+          <strong>{{ item.paperName }}</strong> · 第 {{ item.pageNumber }} 页<br />
+          <code>{{ item.docId }} / {{ item.chunkId }}</code>
+          <p>{{ item.content?.slice(0, 500) }}</p>
+          <a :href="`/rag/papers/${encodeURIComponent(item.docId)}/chunks/${encodeURIComponent(item.chunkId)}`" target="_blank" rel="noopener">回查原文块</a>
+        </div>
+      </details>
+      <details v-if="msg.unified && msg.externalEvidence?.length" class="unified-trace">
+        <summary>外部论文来源 · {{ msg.externalEvidence.length }} 条（仅元数据／摘要，未校验全文）</summary>
+        <div v-for="item in msg.externalEvidence" :key="item.arxivId" class="unified-trace-item">
+          <a :href="item.sourceUrl" target="_blank" rel="noopener">{{ item.title }}</a>
+          <p>arXiv:{{ item.arxivId }} · {{ item.authors }} · {{ item.sourceType }}</p>
+          <p v-if="item.content">{{ item.content.slice(0, 800) }}</p>
+        </div>
+      </details>
+      <p v-if="msg.unified && msg.paperScopeSnapshot" class="unified-trace">
+        本轮论文范围：{{ msg.paperScopeSnapshot.effectiveScope }} · {{ msg.paperScopeSnapshot.docIds?.length || 0 }} 篇（发送时固定）
+      </p>
+      <p v-if="msg.unified && msg.sourceVerification?.unverifiedMentionedExternalIds?.length" class="unified-trace">
+        回答提及的 arXiv 编号 {{ msg.sourceVerification.unverifiedMentionedExternalIds.join('、') }} 未在本轮 MCP 返回来源中核实；请勿据此认定论文内容正确。
+      </p>
+      <p v-if="msg.unified && msg.sourceVerification?.requestedExternalSourceMissing" class="unified-trace">
+        本轮没有取得 MCP 返回的外部论文来源；回答中的外部论文信息未获本轮检索核实。
+      </p>
+      <p v-if="msg.unified && msg.sourceVerification?.returnedExternalIds?.length" class="unified-trace">
+        本轮 MCP 返回 {{ msg.sourceVerification.returnedExternalIds.length }} 个外部来源编号；只核实返回记录，未核实全文、实验数据或结论。
+      </p>
 
       <!-- 操作栏 -->
       <div v-if="msg.content" class="msg-actions" :class="{ visible: copied }">
@@ -133,9 +182,10 @@
 </template>
 
 <script setup>
-import { ref, nextTick, watch, onMounted, onBeforeUnmount } from 'vue'
+import { ref, computed, nextTick, watch, onMounted, onBeforeUnmount } from 'vue'
 import { renderMarkdown, enhanceCodeBlocks } from '../utils/markdown.js'
 import { roleDisplayName, buildErrorReport, copyToClipboard } from '../utils/format.js'
+import { toolTotals, formatToolTotals, formatExecutionSummary } from '../utils/messageStats.js'
 import ToolCallCard from './ToolCallCard.vue'
 
 const props = defineProps({
@@ -143,14 +193,37 @@ const props = defineProps({
   isLastAi: { type: Boolean, default: false }
 })
 
+const toolSummary = computed(() => toolTotals(props.msg))
+
 defineEmits(['regenerate'])
 
 const bubbleRef = ref(null)
+const evidenceDetails = ref(null)
+function renderAnswer(content) {
+  if (!props.msg.unified || !props.msg.evidence?.length) return renderMarkdown(content)
+  const evidence = new Map(props.msg.evidence.map((item, index) => [item.chunkId, { item, index }]))
+  const linked = content.replace(/\[docId=([0-9a-f]{8});pageNumber=([1-9]\d*);chunkId=([A-Za-z0-9-]+)\]/g,
+    (raw, docId, page, chunkId) => {
+      const match = evidence.get(chunkId)
+      return match && match.item.docId === docId && String(match.item.pageNumber) === page
+        ? `[来源 ${match.index + 1}](#evidence-${chunkId})` : raw
+    })
+  return renderMarkdown(linked)
+}
+function openCitation(event) {
+  const link = event.target.closest('a[href^="#evidence-"]')
+  if (!link) return
+  event.preventDefault()
+  if (evidenceDetails.value) evidenceDetails.value.open = true
+  nextTick(() => document.getElementById(link.getAttribute('href').slice(1))?.scrollIntoView({ behavior: 'smooth', block: 'nearest' }))
+}
 const copied = ref(false)
+let copiedTimer = null
 
 // ===== 全屏查看 =====
 const fullscreen = ref(false)
 const fullscreenCopied = ref(false)
+let fullscreenCopiedTimer = null
 const fullscreenContentRef = ref(null)
 
 function openFullscreen() {
@@ -183,7 +256,8 @@ async function copyFullscreenContent() {
   const ok = await copyToClipboard(text)
   if (ok) {
     fullscreenCopied.value = true
-    setTimeout(() => { fullscreenCopied.value = false }, 1500)
+    clearTimeout(fullscreenCopiedTimer)
+    fullscreenCopiedTimer = setTimeout(() => { fullscreenCopied.value = false }, 1500)
   }
 }
 
@@ -266,6 +340,8 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  clearTimeout(copiedTimer)
+  clearTimeout(fullscreenCopiedTimer)
   if (codeRafId) cancelAnimationFrame(codeRafId)
   if (codeObserver) { codeObserver.disconnect(); codeObserver = null }
   // 清理全屏相关
@@ -285,7 +361,8 @@ async function copyMessage() {
   const ok = await copyToClipboard(text)
   if (ok) {
     copied.value = true
-    setTimeout(() => { copied.value = false }, 2000)
+    clearTimeout(copiedTimer)
+    copiedTimer = setTimeout(() => { copied.value = false }, 2000)
   }
 }
 
@@ -892,4 +969,9 @@ async function copyPseSteps() {
   font-size: 13px;
   line-height: 1.6;
 }
+.unified-trace { margin: 8px 0; padding: 8px 10px; border: 1px solid #e5e7eb; border-radius: 8px; font-size: 12px; }
+.unified-trace summary { cursor: pointer; font-weight: 600; color: #334155; }
+.unified-trace-item { margin-top: 8px; padding-top: 7px; border-top: 1px solid #eef0f3; overflow-wrap: anywhere; }
+.unified-trace-item p { white-space: pre-wrap; margin: 5px 0; }
+.unified-trace-item a { color: #3156c8; }
 </style>

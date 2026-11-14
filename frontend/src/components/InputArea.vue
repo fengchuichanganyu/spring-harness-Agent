@@ -1,7 +1,7 @@
 <template>
   <div class="input-wrapper">
     <!-- 示例问题（按模式 + 当前环境能力动态生成，可刷新） -->
-    <div class="examples-bar" v-if="examples.length">
+    <div class="examples-bar" v-if="showExamples && examples.length">
       <span class="examples-label">试试：</span>
       <div class="examples-list">
         <button
@@ -49,7 +49,8 @@ const props = defineProps({
   placeholder: { type: String, default: '' },
   loading: { type: Boolean, default: false },
   hint: { type: String, default: '' },
-  mode: { type: String, default: 'chat' }
+  mode: { type: String, default: 'chat' },
+  showExamples: { type: Boolean, default: true }
 })
 
 const emit = defineEmits(['update:modelValue', 'send', 'stop'])

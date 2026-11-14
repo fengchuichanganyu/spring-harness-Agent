@@ -2,16 +2,27 @@
   <div class="rag-panel">
     <div class="rag-upload">
       <label class="upload-btn" :class="{ disabled: uploading }">
-        <input type="file" @change="handleFileSelect" accept=".txt,.md,.pdf,.json,.xml,.java,.py,.js,.ts" hidden />
-        {{ uploading ? '上传中...' : '📎 上传文档' }}
+        <input type="file" @change="handleFileSelect" :accept="selectionMode ? '.pdf' : '.txt,.md,.pdf,.json,.xml,.java,.py,.js,.ts'" hidden />
+        {{ uploading ? '上传中...' : (selectionMode ? '📎 上传 PDF' : '📎 上传文档') }}
       </label>
       <span class="rag-stats">
-        {{ documents.length }} 个文档 · {{ totalChunks }} 个向量块
+        {{ visibleDocuments.length }} 个文档 · {{ totalChunks }} 个向量块
       </span>
+      <button v-if="selectionMode" type="button" @click="emit('scope-change', 'ALL')">全部论文</button>
+      <button v-if="selectionMode" type="button" @click="emit('scope-change', 'NONE')">本轮不使用论文</button>
     </div>
-    <div v-if="documents.length" class="rag-doc-list">
-      <div v-for="doc in documents" :key="doc.docId" class="rag-doc-item">
+    <div v-if="uploading" role="status">{{ uploadStatus }}</div>
+    <div v-if="uploadError" role="alert">{{ uploadError }}</div>
+    <div v-if="selectionMode && scopeMode === 'NONE'" role="status">已明确选择本轮不使用论文；新上传论文不会加入当前检索范围。</div>
+    <details :open="!selectionMode" class="paper-resource-list">
+      <summary>论文资源 · {{ scopeMode === 'NONE' ? '本轮不使用论文' : scopeMode === 'AUTO' ? `自动使用可用论文（${resources.filter(item => item.retrievable).length} 篇）` : scopeMode === 'ALL' ? `全部可用论文（${resources.filter(item => item.retrievable).length} 篇）` : `指定论文（已选 ${selectedIds.length} 篇）` }}</summary>
+    <div v-if="visibleDocuments.length" class="rag-doc-list">
+      <div v-for="doc in visibleDocuments" :key="doc.docId" class="rag-doc-item">
+        <label v-if="selectionMode && doc.fileName?.toLowerCase().endsWith('.pdf')" class="paper-choice">
+          <input type="checkbox" :disabled="!resourceFor(doc.docId)?.retrievable" :checked="selectedIds.includes(doc.docId)" @change="togglePaper(doc.docId)" /> 参与分析
+        </label>
         <span class="doc-name">{{ doc.fileName }}</span>
+        <span v-if="selectionMode" class="doc-meta">{{ resourceFor(doc.docId)?.reason || '正在确认资源状态' }}</span>
         <span class="doc-meta">{{ doc.chunkCount }} 块 · {{ formatSize(doc.size) }} · {{ doc.uploadTime }}</span>
         <div class="doc-actions">
           <button class="doc-preview" @click="previewDocument(doc)">预览</button>
@@ -19,7 +30,8 @@
         </div>
       </div>
     </div>
-    <div v-else class="rag-empty">暂无文档，上传后即可基于知识库问答</div>
+    <div v-else class="rag-empty">暂无论文，可上传 PDF 后提问</div>
+    </details>
 
     <!-- 文档预览浮层 -->
     <div v-if="previewDoc" class="preview-overlay" @click.self="closePreview">
@@ -40,10 +52,35 @@
 <script setup>
 import { ref, computed, onMounted } from 'vue'
 import { renderMarkdown } from '../utils/markdown'
+import { createLatestResourceGate } from '../utils/paperScope'
+
+const props = defineProps({
+  selectionMode: { type: Boolean, default: false },
+  selectedIds: { type: Array, default: () => [] },
+  scopeMode: { type: String, default: 'AUTO' },
+  sessionId: { type: String, default: '' }
+})
+const emit = defineEmits(['selection-change', 'scope-change', 'upload-complete'])
+
+function togglePaper(docId) {
+  const ids = props.selectedIds.includes(docId)
+    ? props.selectedIds.filter(id => id !== docId)
+    : [...props.selectedIds, docId]
+  emit('selection-change', { sessionId: props.sessionId, ids,
+    expectedIds: [...props.selectedIds] })
+}
 
 // RAG 文档管理
 const documents = ref([])
+const resources = ref([])
+const resourceGate = createLatestResourceGate()
+const resourceFor = docId => resources.value.find(item => item.docId === docId)
 const uploading = ref(false)
+const uploadStatus = ref('')
+const uploadError = ref('')
+const visibleDocuments = computed(() => props.selectionMode
+  ? documents.value.filter(doc => doc.fileName?.toLowerCase().endsWith('.pdf'))
+  : documents.value)
 
 // 文档预览
 const previewDoc = ref(null)
@@ -51,14 +88,16 @@ const previewContent = ref('')
 const previewLoading = ref(false)
 const previewError = ref('')
 
-const totalChunks = computed(() => documents.value.reduce((sum, d) => sum + d.chunkCount, 0))
+const totalChunks = computed(() => visibleDocuments.value.reduce((sum, d) => sum + d.chunkCount, 0))
 
 const renderedContent = computed(() => {
   if (!previewContent.value) return ''
   try {
     return renderMarkdown(previewContent.value)
   } catch {
-    return `<pre>${previewContent.value}</pre>`
+    const escaped = previewContent.value.replaceAll('&', '&amp;').replaceAll('<', '&lt;')
+      .replaceAll('>', '&gt;').replaceAll('"', '&quot;').replaceAll("'", '&#39;')
+    return `<pre>${escaped}</pre>`
   }
 })
 
@@ -69,41 +108,66 @@ function formatSize(bytes) {
 }
 
 async function loadDocuments() {
+  const generation = resourceGate.begin()
   try {
-    const res = await fetch('/rag/documents')
-    if (res.ok) {
-      documents.value = await res.json()
+    const [res, status] = await Promise.all([fetch('/rag/documents'),
+      props.selectionMode ? fetch('/rag/papers/resources') : Promise.resolve(null)])
+    if (res.ok && (!status || status.ok)) {
+      const nextDocuments = await res.json()
+      const nextResources = status ? await status.json() : []
+      if (resourceGate.isCurrent(generation)) {
+        documents.value = nextDocuments
+        resources.value = nextResources
+        uploadError.value = ''
+      }
+      return nextResources
+    } else {
+      if (resourceGate.isCurrent(generation))
+        uploadError.value = `加载论文资源失败：HTTP ${res.ok ? status?.status : res.status}`
     }
   } catch (e) {
-    console.error('加载文档列表失败', e)
+    if (resourceGate.isCurrent(generation)) uploadError.value = '加载论文列表失败：' + e.message
   }
+  return []
 }
 
 async function handleFileSelect(event) {
   const file = event.target.files[0]
-  if (!file) return
+  if (!file || uploading.value) return
   await uploadDocument(file)
   event.target.value = ''
 }
 
 async function uploadDocument(file) {
+  const uploadSessionId = props.sessionId
   uploading.value = true
+  uploadError.value = ''
+  uploadStatus.value = `${file.name} · 上传 0%`
   try {
     const formData = new FormData()
     formData.append('file', file)
-    const res = await fetch('/rag/documents', {
-      method: 'POST',
-      body: formData
+    const uploaded = await new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest()
+      xhr.open('POST', '/rag/documents')
+      xhr.upload.onprogress = event => {
+        if (event.lengthComputable) uploadStatus.value = `${file.name} · 上传 ${Math.round(event.loaded / event.total * 100)}%`
+      }
+      xhr.upload.onload = () => { uploadStatus.value = `${file.name} · 正在解析并建立索引` }
+      xhr.onload = () => xhr.status >= 200 && xhr.status < 300
+        ? resolve(JSON.parse(xhr.responseText)) : reject(new Error(`HTTP ${xhr.status}: ${xhr.responseText.slice(0, 160)}`))
+      xhr.onerror = () => reject(new Error('网络连接中断'))
+      xhr.send(formData)
     })
-    if (res.ok) {
-      await loadDocuments()
-    } else {
-      alert('上传失败：' + res.status)
-    }
+    const refreshedResources = await loadDocuments()
+    if (props.selectionMode) emit('upload-complete', {
+      sessionId: uploadSessionId, docId: uploaded.docId,
+      retrievable: refreshedResources.some(item => item.docId === uploaded.docId && item.retrievable)
+    })
   } catch (e) {
-    alert('上传失败：' + e.message)
+    uploadError.value = '上传或解析失败：' + e.message
   } finally {
     uploading.value = false
+    uploadStatus.value = ''
   }
 }
 
@@ -113,9 +177,11 @@ async function deleteDocument(docId) {
     const res = await fetch('/rag/documents/' + docId, { method: 'DELETE' })
     if (res.ok) {
       await loadDocuments()
+    } else {
+      uploadError.value = `删除失败：HTTP ${res.status}`
     }
   } catch (e) {
-    console.error('删除失败', e)
+    uploadError.value = '删除失败：' + e.message
   }
 }
 
@@ -158,6 +224,7 @@ onMounted(() => {
   background: #f8f9fb;
   border-bottom: 1px solid #e8eaed;
 }
+.paper-choice { white-space: nowrap; font-size: 12px; }
 .rag-upload {
   display: flex;
   align-items: center;

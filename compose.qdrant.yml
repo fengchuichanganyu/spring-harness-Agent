@@ -1,0 +1,13 @@
+services:
+  qdrant:
+    # Spring AI 1.1.2 depends on Qdrant Java client 1.13.0; keep server within one minor version.
+    image: qdrant/qdrant:v1.14.1
+    ports:
+      - "127.0.0.1:6333:6333"
+      - "127.0.0.1:6334:6334"
+    volumes:
+      - spring-harness-qdrant-v1-14:/qdrant/storage
+    restart: unless-stopped
+
+volumes:
+  spring-harness-qdrant-v1-14:

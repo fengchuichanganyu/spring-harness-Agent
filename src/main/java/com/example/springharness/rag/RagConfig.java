@@ -3,25 +3,29 @@ package com.example.springharness.rag;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.ai.embedding.EmbeddingModel;
+import com.example.springharness.config.FixedDimensionsEmbeddingModel;
 import org.springframework.ai.transformer.splitter.TokenTextSplitter;
 import org.springframework.ai.vectorstore.SimpleVectorStore;
 import org.springframework.ai.vectorstore.VectorStore;
+import org.springframework.ai.vectorstore.qdrant.QdrantVectorStore;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.boot.actuate.health.Health;
+import org.springframework.boot.actuate.health.HealthIndicator;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 
 import java.io.File;
+import java.util.concurrent.TimeUnit;
+import io.qdrant.client.QdrantClient;
+import io.qdrant.client.QdrantGrpcClient;
 
 /**
  * RAG 配置类：向量库、文本切分器。
  *
- * 向量库使用 SimpleVectorStore + 文件持久化：
- * - 启动时从 ${rag.vector-store-file}（默认 data/vector-store.json）加载
- * - 每次增删文档后由 RagService 调用 save() 写入文件
- * - 重启后向量数据不丢失
+ * 默认使用 Qdrant 持久化向量；rag.vector-store=simple 可回退到原 JSON 向量库。
  *
- * 生产环境可切换为 Redis/PGVector/Milvus 等，仅需替换 VectorStore Bean，
- * 其余代码（RagService、Controller）无需改动。
+ * 两个 VectorStore Bean 由互斥配置控制，业务层继续依赖 VectorStore 接口。
  */
 @Configuration
 public class RagConfig {
@@ -35,6 +39,7 @@ public class RagConfig {
      * 文件持久化向量库。启动时自动加载已有数据。
      */
     @Bean
+    @ConditionalOnProperty(name = "rag.vector-store", havingValue = "simple")
     public VectorStore vectorStore(EmbeddingModel embeddingModel) {
         SimpleVectorStore store = SimpleVectorStore.builder(embeddingModel).build();
 
@@ -56,6 +61,46 @@ public class RagConfig {
         }
 
         return store;
+    }
+
+    @Bean(destroyMethod = "close")
+    @ConditionalOnProperty(name = "rag.vector-store", havingValue = "qdrant", matchIfMissing = true)
+    public QdrantClient qdrantClient(@Value("${rag.qdrant.host:127.0.0.1}") String host,
+                                     @Value("${rag.qdrant.grpc-port:6334}") int port) {
+        return new QdrantClient(QdrantGrpcClient.newBuilder(host, port, false).build());
+    }
+
+    @Bean
+    @ConditionalOnProperty(name = "rag.vector-store", havingValue = "qdrant", matchIfMissing = true)
+    public VectorStore qdrantVectorStore(QdrantClient client, EmbeddingModel embeddingModel,
+            @Value("${rag.qdrant.collection:spring_harness_papers}") String collection,
+            @Value("${rag.embedding-dimensions:1024}") int dimensions) {
+        if (dimensions < 1) throw new IllegalArgumentException("rag.embedding-dimensions must be positive");
+        try {
+            client.listCollectionsAsync().get(5, TimeUnit.SECONDS);
+        } catch (Exception e) {
+            throw new IllegalStateException("Qdrant is unavailable; start compose.qdrant.yml before the backend", e);
+        }
+        // qwen3.7-text-embedding is not in the SDK's known-dimensions map. Its
+        // dimensions() would otherwise make an extra paid embedding request.
+        EmbeddingModel fixedDimensions = new FixedDimensionsEmbeddingModel(embeddingModel, dimensions);
+        return QdrantVectorStore.builder(client, fixedDimensions)
+                .collectionName(collection)
+                .initializeSchema(true)
+                .build();
+    }
+
+    @Bean
+    @ConditionalOnProperty(name = "rag.vector-store", havingValue = "qdrant", matchIfMissing = true)
+    public HealthIndicator qdrantHealthIndicator(QdrantClient client) {
+        return () -> {
+            try {
+                client.listCollectionsAsync().get(2, TimeUnit.SECONDS);
+                return Health.up().build();
+            } catch (Exception e) {
+                return Health.down().withDetail("reason", "Qdrant unavailable").build();
+            }
+        };
     }
 
     /**

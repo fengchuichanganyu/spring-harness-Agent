@@ -4,10 +4,13 @@ import com.example.springharness.util.ErrorSanitizer;
 import com.example.springharness.memory.MemoryService;
 import com.example.springharness.pse.McpToolProvider;
 import com.example.springharness.service.MultiModelService;
+import com.fasterxml.jackson.annotation.JsonIgnore;
+import com.fasterxml.jackson.annotation.JsonProperty;
 import org.springframework.ai.chat.messages.*;
 import org.springframework.ai.chat.model.ChatModel;
 import org.springframework.ai.chat.model.ChatResponse;
 import org.springframework.ai.chat.prompt.Prompt;
+import org.springframework.ai.model.tool.DefaultToolCallingChatOptions;
 import org.springframework.ai.model.tool.ToolCallingChatOptions;
 import org.springframework.ai.tool.ToolCallback;
 import org.springframework.beans.factory.annotation.Value;
@@ -78,6 +81,103 @@ public class ReActAgentService {
         return new ReActResult(answer, steps, tokenUsageTracker.getTotal(), tokenUsageTracker.getCallCount());
     }
 
+    /** Runs the existing loop with only request-bound tools and without long-term memory. */
+    public ReActResult runWithTools(String userMessage, String model, List<ToolCallback> scopedTools,
+                                   String systemPrompt, int maxIterations) {
+        return runWithToolsStreaming(userMessage, model, scopedTools, systemPrompt, maxIterations, event -> {});
+    }
+
+    /** Same scoped loop, with observable tool events for an SSE caller. */
+    public ReActResult runWithToolsStreaming(String userMessage, String model, List<ToolCallback> scopedTools,
+                                            String systemPrompt, int maxIterations,
+                                            Consumer<ReActStreamEvent> callback) {
+        return runWithToolsStreamingInternal(userMessage, model, scopedTools, systemPrompt,
+                maxIterations, List.of(), false, callback);
+    }
+
+    /** One request can offer the registered research tools and prior conversation to the same loop. */
+    public ReActResult runWithToolsStreaming(String userMessage, String model, List<ToolCallback> tools,
+                                            String systemPrompt, int maxIterations, List<Message> history,
+                                            Consumer<ReActStreamEvent> callback) {
+        return runWithToolsStreaming(userMessage, model, tools, systemPrompt, maxIterations,
+                history, () -> false, callback);
+    }
+
+    public ReActResult runWithToolsStreaming(String userMessage, String model, List<ToolCallback> tools,
+                                            String systemPrompt, int maxIterations, List<Message> history,
+                                            BooleanSupplier cancelled, Consumer<ReActStreamEvent> callback) {
+        return runWithToolsStreamingInternal(userMessage, model, tools, systemPrompt,
+                maxIterations, history, true, null, cancelled, callback);
+    }
+
+    /**
+     * Explicit request identity for the research path; its callbacks retain their request-bound tools.
+     * The research path never injects long-term memory automatically: the model may instead choose the
+     * request-bound {@code memory_search} tool when the conversation lacks the information it needs.
+     * A caller may also set {@link ResearchExecution#firstCallToolName(String)} to force the first
+     * model turn to call one specific request-bound tool (used for an explicit memory-save request).
+     */
+    public ReActResult runWithToolsStreaming(String userMessage, String model, List<ToolCallback> tools,
+                                            String systemPrompt, int maxIterations, List<Message> history,
+                                            String requestId, BooleanSupplier cancelled,
+                                            Consumer<ReActStreamEvent> callback) {
+        ResearchExecution execution = ResearchExecution.current();
+        if (execution == null || !execution.requestId().equals(requestId))
+            throw new IllegalStateException("Research execution identity mismatch");
+        return runWithToolsStreamingInternal(userMessage, model, tools, systemPrompt, maxIterations,
+                history, false, execution.firstCallToolName(), cancelled, callback);
+    }
+
+    private ReActResult runWithToolsStreamingInternal(String userMessage, String model, List<ToolCallback> tools,
+                                            String systemPrompt, int maxIterations, List<Message> history,
+                                            boolean includeMemory, Consumer<ReActStreamEvent> callback) {
+        return runWithToolsStreamingInternal(userMessage, model, tools, systemPrompt,
+                maxIterations, history, includeMemory, null, () -> false, callback);
+    }
+
+    private ReActResult runWithToolsStreamingInternal(String userMessage, String model, List<ToolCallback> tools,
+                                            String systemPrompt, int maxIterations, List<Message> history,
+                                            boolean includeMemory, String firstCallToolName,
+                                            BooleanSupplier cancelled,
+                                            Consumer<ReActStreamEvent> callback) {
+        if (tools == null || maxIterations < 1 || maxIterations > MAX_ITERATIONS) {
+            throw new IllegalArgumentException("Invalid scoped tools or iteration limit");
+        }
+        TokenUsageTracker tracker = new TokenUsageTracker();
+        List<ReActStep> steps = new ArrayList<>();
+        TokenUsageTracker.bind(tracker);
+        try {
+            String answer = runStreamInternal(userMessage, model, event -> {
+                if ("step".equals(event.type())) steps.add(event.step());
+                callback.accept(event);
+            }, cancelled, List.copyOf(tools), systemPrompt
+                    + (includeMemory ? memoryService.buildMemoryContext(userMessage) : ""),
+                    maxIterations, false, firstCallToolName,
+                    history == null ? List.of() : List.copyOf(history));
+            return new ReActResult(answer, steps, tracker.getTotal(), tracker.getCallCount());
+        } finally {
+            TokenUsageTracker.unbind();
+        }
+    }
+
+    /** Streams a request with an explicit tool allowlist; memory is context, never a tool or evidence source. */
+    public String runStreamWithTools(String userMessage, String model, List<ToolCallback> scopedTools,
+                                     String systemPrompt, int maxIterations,
+                                     Consumer<ReActStreamEvent> callback) {
+        if (scopedTools == null || scopedTools.isEmpty() || maxIterations < 1 || maxIterations > MAX_ITERATIONS) {
+            throw new IllegalArgumentException("Invalid scoped tools or iteration limit");
+        }
+        TokenUsageTracker tracker = new TokenUsageTracker();
+        TokenUsageTracker.bind(tracker);
+        try {
+            return runStreamInternal(userMessage, model, callback, () -> false,
+                    List.copyOf(scopedTools), systemPrompt + memoryService.buildMemoryContext(userMessage),
+                    maxIterations, false);
+        } finally {
+            TokenUsageTracker.unbind();
+        }
+    }
+
     /**
      * 流式执行 ReAct 循环，每完成一个步骤就通过回调推送事件。
      * 事件类型：
@@ -107,7 +207,8 @@ public class ReActAgentService {
         tracker.reset();
         TokenUsageTracker.bind(tracker);
         try {
-            return runStreamInternal(userMessage, model, callback, cancelled);
+            return runStreamInternal(userMessage, model, callback, cancelled,
+                    getAllTools(), buildSystemPrompt(userMessage), MAX_ITERATIONS, true);
         } finally {
             TokenUsageTracker.unbind();
         }
@@ -117,10 +218,22 @@ public class ReActAgentService {
      * ReAct 循环主体（tracker 已由外部绑定到任务作用域）。
      */
     private String runStreamInternal(String userMessage, String model,
-                                     Consumer<ReActStreamEvent> callback, BooleanSupplier cancelled) {
+                                     Consumer<ReActStreamEvent> callback, BooleanSupplier cancelled,
+                                     List<ToolCallback> availableTools, String systemPrompt,
+                                     int maxIterations, boolean remember) {
+        return runStreamInternal(userMessage, model, callback, cancelled, availableTools, systemPrompt,
+                maxIterations, remember, null, List.of());
+    }
+
+    private String runStreamInternal(String userMessage, String model,
+                                     Consumer<ReActStreamEvent> callback, BooleanSupplier cancelled,
+                                     List<ToolCallback> availableTools, String systemPrompt,
+                                     int maxIterations, boolean remember, String firstCallToolName,
+                                     List<Message> history) {
         // 构建对话历史：基础系统提示 + 长期记忆
         List<Message> messages = new ArrayList<>();
-        messages.add(new SystemMessage(buildSystemPrompt(userMessage)));
+        messages.add(new SystemMessage(systemPrompt));
+        messages.addAll(history);
         messages.add(new UserMessage(userMessage));
 
         // 记录每一轮的过程
@@ -128,7 +241,9 @@ public class ReActAgentService {
 
         String finalAnswer = "";
 
-        for (int iteration = 0; iteration < MAX_ITERATIONS; iteration++) {
+        for (int iteration = 0; iteration < maxIterations; iteration++) {
+            ResearchExecution research = ResearchExecution.current();
+            if (research != null) research.checkTime();
             // 检查取消信号：每轮循环开始前可中断
             if (cancelled.getAsBoolean()) {
                 callback.accept(new ReActStreamEvent("interrupted", iteration + 1, null,
@@ -139,10 +254,22 @@ public class ReActAgentService {
 
             // 1. 调用 LLM
             callback.accept(new ReActStreamEvent("thinking", iteration + 1, null, null, null, null));
-            Prompt prompt = buildPrompt(messages, model);
-            ChatResponse response = multiModelService.getChatModel(model).call(prompt);
-            TokenUsageTracker.current(tokenUsageTracker).record(response);
-            AssistantMessage assistantMsg = response.getResult().getOutput();
+            Prompt prompt = buildPrompt(messages, model, availableTools,
+                    remember ? maxTokens : Math.min(Math.max(maxTokens, 1), 1500),
+                    iteration == 0, firstCallToolName);
+            if (research != null) research.modelCallStarted(iteration + 1, availableTools.size());
+            ChatResponse response;
+            AssistantMessage assistantMsg;
+            try {
+                response = multiModelService.getChatModel(model).call(prompt);
+                TokenUsageTracker.current(tokenUsageTracker).record(response);
+                assistantMsg = response.getResult().getOutput();
+            } catch (RuntimeException error) {
+                if (research != null) research.modelCallFailed(iteration + 1, error);
+                throw error;
+            }
+            if (research != null) research.modelCallCompleted(iteration + 1,
+                    assistantMsg.getToolCalls() == null ? 0 : assistantMsg.getToolCalls().size());
 
             // 2. 检查是否有工具调用
             if (!response.hasToolCalls() || assistantMsg.getToolCalls() == null || assistantMsg.getToolCalls().isEmpty()) {
@@ -167,31 +294,50 @@ public class ReActAgentService {
             // 4. 执行所有工具调用
             List<ToolResponseMessage.ToolResponse> toolResponses = new ArrayList<>();
             List<ToolCallInfo> toolCallInfos = new ArrayList<>();
+            List<String> invocationIds = new ArrayList<>();
 
             for (var toolCall : assistantMsg.getToolCalls()) {
+                if (cancelled.getAsBoolean()) return "";
+                if (research != null) research.checkTime();
                 String toolName = toolCall.name();
                 String toolInput = toolCall.arguments();
                 String toolId = toolCall.id();
-
-                callback.accept(new ReActStreamEvent("tool_call", iteration + 1,
-                        new ToolCallInfo(toolName, toolInput, null, 0), null, null, null));
+                String invocationId = UUID.randomUUID().toString();
+                invocationIds.add(invocationId);
+                if (research != null) research.beginToolCall(invocationId, toolName);
 
                 long startTime = System.currentTimeMillis();
-                String toolResult = ContextGuard.truncateToolOutput(executeTool(toolName, toolInput));
+                String toolResult;
+                try {
+                    callback.accept(new ReActStreamEvent("tool_call", iteration + 1,
+                            new ToolCallInfo(invocationId, toolName, toolInput, null, 0), null, null, null));
+                    toolResult = ContextGuard.truncateToolOutput(executeTool(toolName, toolInput, availableTools));
+                } finally {
+                    if (research != null) research.endToolCall();
+                }
                 long durationMs = System.currentTimeMillis() - startTime;
 
-                ToolCallInfo toolCallInfo = new ToolCallInfo(toolName, toolInput, toolResult, durationMs);
+                ToolCallInfo toolCallInfo = new ToolCallInfo(invocationId, toolName, toolInput, toolResult, durationMs);
                 toolResponses.add(new ToolResponseMessage.ToolResponse(toolId, toolName, toolResult));
                 toolCallInfos.add(toolCallInfo);
 
-                callback.accept(new ReActStreamEvent("tool_result", iteration + 1, toolCallInfo, null, null, null));
+                boolean failed = toolResult.startsWith("工具执行失败:")
+                        || toolResult.startsWith("未找到工具:");
+                callback.accept(new ReActStreamEvent(failed ? "tool_error" : "tool_result",
+                        iteration + 1, toolCallInfo, null, null, null));
             }
 
             // 5. 把工具结果加入对话历史
-            messages.add(ToolResponseMessage.builder()
-                    .responses(toolResponses)
-                    .metadata(Map.of())
-                    .build());
+            try {
+                messages.add(ToolResponseMessage.builder()
+                        .responses(toolResponses)
+                        .metadata(Map.of())
+                        .build());
+                if (research != null) research.responseAttached(invocationIds);
+            } catch (RuntimeException error) {
+                if (research != null) research.responseAttachFailed(invocationIds, error);
+                throw error;
+            }
 
             // 上下文防护：裁剪过大的历史，防止 LLM 上下文超长
             ContextGuard.trimMessages(messages, ContextGuard.MAX_HISTORY_CHARS);
@@ -202,8 +348,8 @@ public class ReActAgentService {
             callback.accept(new ReActStreamEvent("step", iteration + 1, null, null, step, null));
 
             // 如果达到最大循环次数，强制结束
-            if (iteration == MAX_ITERATIONS - 1) {
-                finalAnswer = "(达到最大循环次数 " + MAX_ITERATIONS + "，任务可能未完成)";
+            if (iteration == maxIterations - 1) {
+                finalAnswer = "(达到最大循环次数 " + maxIterations + "，任务可能未完成)";
                 ReActStep finalStep = new ReActStep(iteration + 2, "强制结束", finalAnswer, null, null);
                 steps.add(finalStep);
                 callback.accept(new ReActStreamEvent("answer", iteration + 2, null, finalAnswer, finalStep, null));
@@ -212,7 +358,7 @@ public class ReActAgentService {
         }
 
         // 抽取用户消息中的长期记忆（异步）
-        memoryService.extractAndStore(userMessage, "react");
+        if (remember) memoryService.extractAndStore(userMessage, "react");
 
         return finalAnswer;
     }
@@ -222,11 +368,28 @@ public class ReActAgentService {
      * 关键：internalToolExecutionEnabled(false) 禁用内部工具执行，
      * 这样 LLM 返回工具调用后不会自动执行，由我们手动执行并控制多轮循环。
      */
-    private Prompt buildPrompt(List<Message> messages, String model) {
+    private Prompt buildPrompt(List<Message> messages, String model, List<ToolCallback> availableTools,
+                               int outputTokenLimit, boolean firstIteration, String firstCallToolName) {
+        boolean forceFirstTool = firstIteration && firstCallToolName != null
+                && availableTools.stream()
+                        .anyMatch(tool -> firstCallToolName.equals(tool.getToolDefinition().name()));
+        if (forceFirstTool) {
+            // Provider options (DashScope/OpenAI) accept a specific tool_choice; the generic
+            // ToolCallingChatOptions interface does not expose it, so carry it as a bean property
+            // that Spring AI's ModelOptionsUtils.merge copies into the provider-specific options.
+            ToolChoiceOptions options = new ToolChoiceOptions();
+            options.setToolCallbacks(availableTools);
+            options.setInternalToolExecutionEnabled(false);
+            options.setMaxTokens(outputTokenLimit);
+            if (model != null && !model.isBlank()) options.setModel(model);
+            options.setToolChoice(Map.of("type", "function",
+                    "function", Map.of("name", firstCallToolName)));
+            return new Prompt(messages, options);
+        }
         ToolCallingChatOptions.Builder optionsBuilder = ToolCallingChatOptions.builder()
-                .toolCallbacks(getAllTools())
+                .toolCallbacks(availableTools)
                 .internalToolExecutionEnabled(false)
-                .maxTokens(maxTokens);
+                .maxTokens(outputTokenLimit);
 
         if (model != null && !model.isBlank()) {
             optionsBuilder.model(model);
@@ -235,11 +398,27 @@ public class ReActAgentService {
         return new Prompt(messages, optionsBuilder.build());
     }
 
+    /** Adds the provider-neutral tool_choice property expected by DashScope/OpenAI option merging. */
+    static final class ToolChoiceOptions extends DefaultToolCallingChatOptions {
+        private Object toolChoice;
+
+        @JsonProperty("tool_choice")
+        public Object getToolChoice() { return toolChoice; }
+
+        @JsonProperty("tool_choice")
+        public void setToolChoice(Object toolChoice) { this.toolChoice = toolChoice; }
+
+        /** Tool callbacks are merged separately by the provider; they are not JSON options. */
+        @Override
+        @JsonIgnore
+        public List<ToolCallback> getToolCallbacks() { return super.getToolCallbacks(); }
+    }
+
     /**
      * 执行单个工具。
      */
-    private String executeTool(String toolName, String toolInput) {
-        for (ToolCallback callback : getAllTools()) {
+    private String executeTool(String toolName, String toolInput, List<ToolCallback> availableTools) {
+        for (ToolCallback callback : availableTools) {
             if (callback.getToolDefinition().name().equals(toolName)) {
                 try {
                     // 工具输出脱敏：过滤 API Key/token/secret 等敏感凭证，防止泄露到 LLM 上下文或持久化存储
@@ -249,6 +428,8 @@ public class ReActAgentService {
                 }
             }
         }
+        ResearchExecution research = ResearchExecution.current();
+        if (research != null) research.unregisteredTool(toolName);
         return "未找到工具: " + toolName;
     }
 
@@ -305,5 +486,9 @@ public class ReActAgentService {
     /**
      * 工具调用信息。
      */
-    public record ToolCallInfo(String name, String input, String output, long durationMs) {}
+    public record ToolCallInfo(String callId, String name, String input, String output, long durationMs) {
+        public ToolCallInfo(String name, String input, String output, long durationMs) {
+            this(null, name, input, output, durationMs);
+        }
+    }
 }

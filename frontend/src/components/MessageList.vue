@@ -1,8 +1,8 @@
 <template>
-  <div class="chat-container" ref="chatContainer">
+  <div class="chat-container" ref="chatContainer" @scroll="trackScroll">
     <MessageItem
       v-for="(msg, index) in messages"
-      :key="index"
+      :key="msg.id"
       :msg="msg"
       :is-last-ai="isLastAiMessage(index)"
       @regenerate="$emit('regenerate')"
@@ -21,6 +21,11 @@ const props = defineProps({
 defineEmits(['regenerate'])
 
 const chatContainer = ref(null)
+const pinned = ref(true)
+function trackScroll() {
+  const el = chatContainer.value
+  if (el) pinned.value = el.scrollHeight - el.scrollTop - el.clientHeight < 100
+}
 let resizeObserver = null
 
 /** 判断是否是最后一条 AI 消息（用于显示重新生成按钮） */
@@ -36,7 +41,7 @@ function isLastAiMessage(index) {
 /** 自动滚动到底部（immediate=true 时立即滚动，无动画） */
 function scrollToBottom(immediate = false) {
   nextTick(() => {
-    if (chatContainer.value) {
+    if (chatContainer.value && (pinned.value || immediate)) {
       if (immediate) {
         // 临时关闭平滑滚动，确保立即到位
         const prevBehavior = chatContainer.value.style.scrollBehavior

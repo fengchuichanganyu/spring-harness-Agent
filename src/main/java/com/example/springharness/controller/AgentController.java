@@ -121,7 +121,7 @@ public class AgentController {
      * ReAct Agent SSE 流式输出：实时推送思考过程、工具调用和最终答案。
      */
     @GetMapping(value = "/react/stream", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
-    public SseEmitter reactChatStream(
+    public SseEmitter reactChatStream( 
             @RequestParam String message,
             @RequestParam(required = false) String model) {
 

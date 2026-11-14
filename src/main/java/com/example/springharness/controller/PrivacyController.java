@@ -1,6 +1,7 @@
 package com.example.springharness.controller;
 
 import com.example.springharness.memory.MemoryStore;
+import com.example.springharness.memory.MemoryService;
 import com.example.springharness.rag.DocumentInfo;
 import com.example.springharness.rag.RagService;
 import com.example.springharness.task.LongTaskStore;
@@ -46,11 +47,13 @@ public class PrivacyController {
 
     private final LongTaskStore taskStore;
     private final MemoryStore memoryStore;
+    private final MemoryService memoryService;
     private final RagService ragService;
 
-    public PrivacyController(LongTaskStore taskStore, MemoryStore memoryStore, RagService ragService) {
+    public PrivacyController(LongTaskStore taskStore, MemoryStore memoryStore, MemoryService memoryService, RagService ragService) {
         this.taskStore = taskStore;
         this.memoryStore = memoryStore;
+        this.memoryService = memoryService;
         this.ragService = ragService;
     }
 
@@ -170,7 +173,7 @@ public class PrivacyController {
         // 删除 Memory
         try {
             int memoryCount = memoryStore.count();
-            memoryStore.clear();
+            memoryService.clear();
             result.put("memoryDeleted", memoryCount);
         } catch (Exception e) {
             log.warn("删除 Memory 失败: {}", e.getMessage());

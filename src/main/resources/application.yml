@@ -39,38 +39,30 @@ spring:
     # 启用后，MCP 工具会自动被 Planner/Specialist 使用，无需修改代码
     mcp:
       client:
+        enabled: ${SPRING_AI_MCP_CLIENT_ENABLED:false}
         # MCP 请求超时（秒）：portfolio-check / pse-review 等长耗时工具需要几分钟，
         # 默认超时太短会导致工具调用失败，Specialist 反复重试达到循环上限
-        request-timeout: 600s
+        request-timeout: 30s
         # STDIO 传输：启动本地 MCP 服务器进程
         stdio:
           connections:
-            # 文件系统 MCP：允许 Agent 读取/写入指定目录的文件
-            # 需先全局安装：npm i -g @modelcontextprotocol/server-filesystem
-            # 路径全部走环境变量，默认隔离到 ./data/mcp-workspace/（避免访问 .env、源码等敏感文件）
-            # 换机器无需改 yml；如需访问项目目录请在 .env 中显式配置 MCP_FS_DIR
-            filesystem:
-              command: "${MCP_FS_COMMAND:${user.home}/.npm-global/bin/mcp-server-filesystem}"
+            arxiv:
+              command: docker
               args:
-                - "${MCP_FS_DIR:./data/mcp-workspace/}"
-            # 投资数据体检 MCP：weekly-investment 技能前置，刷新 asset-lens 快照并扫描异常（只读）
-            # 桥接 resolve-skills/weekly-investment 脚本 → autogen-pse / asset-lens 数据管线
-            portfolio-check:
-              command: node
-              args:
-                - "${RESOLVE_SKILLS_DIR:../../harness/resolve-skills}/skills/weekly-investment/scripts/portfolio-check.mjs"
-              env:
-                AUTOGEN_PSE_DIR: "${AUTOGEN_PSE_DIR:../../../frameworks/autogen-pse}"
-            # 深度投资周报 MCP：weekly-investment 技能核心，重算快照 + PSE 三角色流水线生成周报（2-6 分钟，默认 agnes 免费）
-            pse-review:
-              command: node
-              args:
-                - "${RESOLVE_SKILLS_DIR:../../harness/resolve-skills}/skills/weekly-investment/scripts/pse-review.mjs"
-              env:
-                AUTOGEN_PSE_DIR: "${AUTOGEN_PSE_DIR:../../../frameworks/autogen-pse}"
-                PSE_REVIEW_PROVIDER: "${PSE_REVIEW_PROVIDER:agnes}"
-                # 报告副本落盘目录（resolve-studio 的 sandbox，供 Web UI 预览）
-                RESOLVE_STUDIO_DIR: "${RESOLVE_STUDIO_DIR:../../harness/resolve-studio}"
+                - run
+                - --interactive
+                - --rm
+                - --no-healthcheck
+                - --read-only
+                - --tmpfs
+                - /tmp
+                - --memory
+                - 512m
+                - --pids-limit
+                - "128"
+                - -e
+                - MCP_TRANSPORT_TYPE=stdio
+                - ghcr.io/cyanheads/arxiv-mcp-server:1.8.0
         # Streamable HTTP 传输：连接远程 MCP 服务器
         # streamable-http:
         #   connections:
@@ -82,15 +74,9 @@ mcp:
   enabled: ${MCP_ENABLED:false}
   # MCP 服务器列表（用于前端展示，需与 spring.ai.mcp.client 下的配置一致）
   servers:
-    - name: filesystem
+    - name: arxiv
       type: stdio
-      description: 文件系统操作（读取/写入/搜索文件）
-    - name: portfolio-check
-      type: stdio
-      description: 投资数据体检（刷新 asset-lens 快照 + 扫描异常，只读）
-    - name: pse-review
-      type: stdio
-      description: 深度投资周报（PSE 三角色流水线 + 个人知识库检索）
+      description: Public arXiv paper metadata search (read only)
 
 # PSE 协作编排配置
 pse:
@@ -100,7 +86,19 @@ pse:
   parallel-enabled: ${PSE_PARALLEL_ENABLED:true}
 
 server:
-  port: ${SERVER_PORT:8080}
+  # Single-user local demo: do not expose unauthenticated document and memory APIs to the LAN.
+  address: ${SERVER_ADDRESS:127.0.0.1}
+  port: ${SERVER_PORT:8081}
+
+# One active VectorStore bean. Qdrant keeps vectors in a Docker named volume;
+# the existing JSON registry and PDF evidence files remain separate and untouched.
+rag:
+  vector-store: ${RAG_VECTOR_STORE:qdrant}
+  embedding-dimensions: ${RAG_EMBEDDING_DIMENSIONS:1024}
+  qdrant:
+    host: ${QDRANT_HOST:127.0.0.1}
+    grpc-port: ${QDRANT_GRPC_PORT:6334}
+    collection: ${QDRANT_COLLECTION:spring_harness_papers}
 
 # Docker 沙箱配置：代码执行工具的安全隔离环境
 sandbox:

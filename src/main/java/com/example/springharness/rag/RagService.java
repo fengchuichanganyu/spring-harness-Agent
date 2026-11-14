@@ -1,5 +1,7 @@
 package com.example.springharness.rag;
 
+import com.example.springharness.agent.ResearchExecution;
+
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
@@ -19,6 +21,7 @@ import org.springframework.web.multipart.MultipartFile;
 
 import java.io.File;
 import java.io.IOException;
+import java.nio.file.Path;
 import java.nio.charset.StandardCharsets;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
@@ -29,7 +32,7 @@ import java.util.concurrent.ConcurrentHashMap;
  * RAG 服务：文档加载、切分、向量化、存储、检索、文档管理。
  *
  * 持久化策略：
- * - 向量数据：SimpleVectorStore.save() → data/vector-store.json
+ * - 向量数据：默认由 Qdrant 持久化；simple 回退模式保存到 data/vector-store.json
  * - 文档元信息：JSON 序列化 → data/document-registry.json
  * - 启动时自动加载，增删文档后立即保存（实时持久化）
  *
@@ -42,11 +45,13 @@ import java.util.concurrent.ConcurrentHashMap;
 public class RagService {
 
     private static final Logger log = LoggerFactory.getLogger(RagService.class);
+    private static final int EMBEDDING_BATCH_SIZE = 20; // DashScope accepts at most 25 texts per request.
 
     private final VectorStore vectorStore;
     private final TokenTextSplitter tokenTextSplitter;
     private final MarkdownTextSplitter markdownTextSplitter;
     private final ParagraphTextSplitter paragraphTextSplitter;
+    private final PaperFileStore paperFileStore;
 
     @Value("${rag.vector-store-file:data/vector-store.json}")
     private String vectorStoreFile;
@@ -57,22 +62,28 @@ public class RagService {
     @Value("${rag.document-content-file:data/document-contents.json}")
     private String documentContentFile;
 
+    @Value("${rag.chunk-evidence-file:data/chunk-evidence.json}")
+    private String chunkEvidenceFile;
+
     /** 文档元信息存储：docId -> DocumentInfo */
     private final Map<String, DocumentInfo> documentRegistry = new ConcurrentHashMap<>();
 
     /** 文档内容存储：docId -> 块文本列表（用于预览） */
     private final Map<String, List<String>> documentContents = new ConcurrentHashMap<>();
+    private final Map<String, EvidenceChunk> chunkEvidence = new ConcurrentHashMap<>();
 
     private final ObjectMapper objectMapper = new ObjectMapper().registerModule(new JavaTimeModule());
 
     public RagService(VectorStore vectorStore,
                       TokenTextSplitter tokenTextSplitter,
                       MarkdownTextSplitter markdownTextSplitter,
-                      ParagraphTextSplitter paragraphTextSplitter) {
+                      ParagraphTextSplitter paragraphTextSplitter,
+                      PaperFileStore paperFileStore) {
         this.vectorStore = vectorStore;
         this.tokenTextSplitter = tokenTextSplitter;
         this.markdownTextSplitter = markdownTextSplitter;
         this.paragraphTextSplitter = paragraphTextSplitter;
+        this.paperFileStore = paperFileStore;
     }
 
     /**
@@ -80,6 +91,15 @@ public class RagService {
      */
     @PostConstruct
     public void loadRegistry() {
+        File evidenceFile = new File(chunkEvidenceFile);
+        if (evidenceFile.exists() && evidenceFile.length() > 0) {
+            try {
+                chunkEvidence.putAll(objectMapper.readValue(evidenceFile,
+                        new TypeReference<Map<String, EvidenceChunk>>() {}));
+            } catch (Exception e) {
+                throw new IllegalStateException("Cannot load chunk evidence; preserve the file and repair it before starting", e);
+            }
+        }
         // 加载文档元信息
         File file = new File(documentRegistryFile);
         if (file.exists() && file.length() > 0) {
@@ -90,7 +110,7 @@ public class RagService {
                 }
                 log.info("文档元信息已从文件加载: {} ({} 个文档)", documentRegistryFile, list.size());
             } catch (Exception e) {
-                log.warn("文档元信息文件加载失败: {}", e.getMessage());
+                throw new IllegalStateException("Cannot load document registry; preserve the file and repair it before starting", e);
             }
         }
 
@@ -103,7 +123,7 @@ public class RagService {
                 documentContents.putAll(contents);
                 log.info("文档内容已从文件加载: {} ({} 个文档)", documentContentFile, contents.size());
             } catch (Exception e) {
-                log.warn("文档内容文件加载失败: {}", e.getMessage());
+                throw new IllegalStateException("Cannot load document content; preserve the file and repair it before starting", e);
             }
         }
     }
@@ -118,16 +138,36 @@ public class RagService {
 
         String originalFileName = file.getOriginalFilename();
         String docId = UUID.randomUUID().toString().substring(0, 8);
-        List<Document> rawDocuments = loadDocuments(file, originalFileName);
+        boolean pdf = originalFileName.toLowerCase(Locale.ROOT).endsWith(".pdf");
+        Path retainedPdf = null;
+        List<Document> rawDocuments;
+        try {
+            if (pdf) {
+                retainedPdf = paperFileStore.store(docId, file);
+                rawDocuments = loadPdf(retainedPdf);
+            } else {
+                rawDocuments = loadDocuments(file, originalFileName);
+            }
+        } catch (IOException | RuntimeException e) {
+            if (retainedPdf != null) paperFileStore.delete(docId);
+            throw e;
+        }
 
         // 按文件类型选择切分器
         TextSplitter splitter = selectSplitter(originalFileName);
 
         // 文本切分
-        List<Document> chunks = splitter.apply(rawDocuments);
+        List<Document> chunks;
+        try {
+            chunks = splitter.apply(rawDocuments);
+        } catch (RuntimeException e) {
+            if (retainedPdf != null) paperFileStore.delete(docId);
+            throw e;
+        }
 
         // 空文档保护
         if (chunks == null || chunks.isEmpty()) {
+            if (retainedPdf != null) paperFileStore.delete(docId);
             throw new IllegalArgumentException("文档内容为空或无法解析，请上传包含有效文本内容的文件");
         }
 
@@ -135,10 +175,47 @@ public class RagService {
         for (Document chunk : chunks) {
             chunk.getMetadata().put("docId", docId);
             chunk.getMetadata().put("source", originalFileName);
+            if (pdf) {
+                Integer page = pageNumber(chunk.getMetadata().get("page_number"));
+                if (page == null || page < 1) {
+                    paperFileStore.delete(docId);
+                    throw new IllegalArgumentException("PDF chunk is missing a valid page number");
+                }
+                chunk.getMetadata().put("paperId", docId);
+                chunk.getMetadata().put("chunkId", chunk.getId());
+                chunk.getMetadata().put("paperName", originalFileName);
+            }
         }
 
         // 向量化并存储（SimpleVectorStore.add 会自动调用 EmbeddingModel）
-        vectorStore.add(chunks);
+        List<String> attemptedIds = new ArrayList<>();
+        try {
+            for (int offset = 0; offset < chunks.size(); offset += EMBEDDING_BATCH_SIZE) {
+                List<Document> batch = chunks.subList(offset, Math.min(offset + EMBEDDING_BATCH_SIZE, chunks.size()));
+                attemptedIds.addAll(batch.stream().map(Document::getId).toList());
+                vectorStore.add(batch);
+            }
+        } catch (RuntimeException e) {
+            if (!attemptedIds.isEmpty()) {
+                try {
+                    vectorStore.delete(attemptedIds);
+                } catch (RuntimeException cleanupFailure) {
+                    e.addSuppressed(cleanupFailure);
+                    log.error("Failed to roll back partial vectors for docId={}; inspect Qdrant for orphan points", docId,
+                            cleanupFailure);
+                }
+            }
+            if (retainedPdf != null) paperFileStore.delete(docId);
+            throw e;
+        }
+        if (pdf) {
+            for (Document chunk : chunks) {
+                Integer page = pageNumber(chunk.getMetadata().get("page_number"));
+                Integer endPage = pageNumber(chunk.getMetadata().get("end_page_number"));
+                chunkEvidence.put(chunk.getId(), new EvidenceChunk(chunk.getId(), docId,
+                        originalFileName, page, endPage == null ? page : endPage, chunk.getText()));
+            }
+        }
 
         // 记录 chunk id 列表（用于后续删除）
         List<String> chunkIds = chunks.stream().map(Document::getId).toList();
@@ -170,6 +247,31 @@ public class RagService {
         return new ArrayList<>(documentRegistry.values());
     }
 
+    /** Registry/file/evidence checks are local; Qdrant health is only known during retrieval. */
+    public record PaperResource(String docId, String fileName, int chunkCount,
+                                boolean registered, boolean originalPresent, boolean parsed, boolean evidenceComplete,
+                                boolean retrievable, String reason, String vectorIndexStatus) {}
+
+    public List<PaperResource> listPaperResources() {
+        return documentRegistry.values().stream()
+                .filter(info -> info.fileName() != null && info.fileName().toLowerCase(Locale.ROOT).endsWith(".pdf"))
+                .sorted(Comparator.comparing(DocumentInfo::docId))
+                .map(info -> {
+                    boolean original = paperFileStore.find(info.docId()).isPresent();
+                    boolean parsed = info.chunkCount() > 0 && info.chunkIds() != null && !info.chunkIds().isEmpty();
+                    boolean evidence = parsed
+                            && info.chunkIds().stream().allMatch(chunk -> {
+                                EvidenceChunk item = chunkEvidence.get(chunk);
+                                return item != null && info.docId().equals(item.docId())
+                                        && item.pageNumber() > 0 && item.content() != null && !item.content().isBlank();
+                            });
+                    String reason = !original ? "PDF 原件缺失" : !parsed ? "PDF 尚无解析块"
+                            : !evidence ? "解析证据不完整" : "可尝试检索；向量索引在查询时确认";
+                    return new PaperResource(info.docId(), info.fileName(), info.chunkCount(),
+                            true, original, parsed, evidence, original && evidence, reason, "查询时确认");
+                }).toList();
+    }
+
     /**
      * 获取文档内容（用于预览），每个块前标注序号。
      */
@@ -193,20 +295,24 @@ public class RagService {
      * 删除文档及其所有向量块。
      */
     public boolean deleteDocument(String docId) {
-        DocumentInfo info = documentRegistry.remove(docId);
+        DocumentInfo info = documentRegistry.get(docId);
         if (info == null) {
             return false;
         }
-        // 从向量库删除所有 chunk
+        // Do not remove local metadata if the vector database rejected the delete.
         if (info.chunkIds() != null && !info.chunkIds().isEmpty()) {
             vectorStore.delete(info.chunkIds());
         }
 
+        documentRegistry.remove(docId);
         // 删除文档内容
         documentContents.remove(docId);
-
-        // 实时持久化
+        if (info.chunkIds() != null) info.chunkIds().forEach(chunkEvidence::remove);
         persist();
+        if (info.fileName().toLowerCase(Locale.ROOT).endsWith(".pdf")) {
+            try { paperFileStore.delete(docId); }
+            catch (IOException e) { log.warn("Could not delete stored PDF for {}: {}", docId, e.getMessage()); }
+        }
 
         return true;
     }
@@ -218,21 +324,25 @@ public class RagService {
      */
     public int clearAll() {
         int count = documentRegistry.size();
+        List<String> pdfIds = documentRegistry.values().stream()
+                .filter(info -> info.fileName().toLowerCase(Locale.ROOT).endsWith(".pdf"))
+                .map(DocumentInfo::docId).toList();
         // 收集所有 chunkId 并从向量库删除
         List<String> allChunkIds = documentRegistry.values().stream()
                 .filter(info -> info.chunkIds() != null)
                 .flatMap(info -> info.chunkIds().stream())
                 .toList();
         if (!allChunkIds.isEmpty()) {
-            try {
-                vectorStore.delete(allChunkIds);
-            } catch (Exception e) {
-                log.warn("清空向量库时部分删除失败: {}", e.getMessage());
-            }
+            vectorStore.delete(allChunkIds);
         }
         documentRegistry.clear();
         documentContents.clear();
+        chunkEvidence.clear();
         persist();
+        for (String pdfId : pdfIds) {
+            try { paperFileStore.delete(pdfId); }
+            catch (IOException e) { log.warn("Could not delete stored PDF for {}: {}", pdfId, e.getMessage()); }
+        }
         log.info("[隐私保护] 已清空所有 RAG 文档，共 {} 个", count);
         return count;
     }
@@ -247,6 +357,95 @@ public class RagService {
                         .topK(topK)
                         .build()
         );
+    }
+
+    public List<Document> searchPaper(String query, String docId, int topK) {
+        requirePaper(docId);
+        if (query == null || query.isBlank() || topK < 1 || topK > 20) {
+            throw new IllegalArgumentException("query must be nonempty and topK must be 1..20");
+        }
+        ResearchExecution execution = ResearchExecution.current();
+        if (execution != null) execution.beforeVectorQuery();
+        List<Document> hits;
+        try {
+            hits = vectorStore.similaritySearch(SearchRequest.builder()
+                    .query(query).topK(topK).filterExpression("docId == '" + docId + "'").build());
+            if (execution != null) execution.vectorQuerySucceeded();
+        } catch (RuntimeException error) {
+            if (execution != null) execution.vectorQueryFailed(error);
+            throw error;
+        }
+        if (execution != null) execution.addVectorCandidates(hits == null ? 0 : hits.size());
+        List<Document> byDocId = hits == null ? List.of() : hits.stream()
+                .filter(d -> docId.equals(d.getMetadata().get("docId"))).toList();
+        if (execution != null) execution.addVectorDocIdAccepted(byDocId.size());
+        List<Document> accepted = byDocId.stream().filter(d -> chunkEvidence.containsKey(d.getId())).toList();
+        if (execution != null) execution.addVectorAccepted(accepted.size());
+        return accepted;
+    }
+
+    /** Multi-paper filter is applied by VectorStore/Qdrant before TopK, never after it. */
+    public List<Document> searchPapers(String query, List<String> docIds, int topK) {
+        if (query == null || query.isBlank() || docIds == null || docIds.isEmpty()
+                || topK < 1 || topK > 100 || new java.util.HashSet<>(docIds).size() != docIds.size()) {
+            throw new IllegalArgumentException("Invalid paper search scope or TopK");
+        }
+        docIds.forEach(this::requirePaper);
+        var filter = new org.springframework.ai.vectorstore.filter.FilterExpressionBuilder()
+                .in("docId", new java.util.ArrayList<Object>(docIds)).build();
+        ResearchExecution execution = ResearchExecution.current();
+        if (execution != null) execution.beforeVectorQuery();
+        List<Document> hits;
+        try {
+            hits = vectorStore.similaritySearch(SearchRequest.builder()
+                    .query(query).topK(topK).filterExpression(filter).build());
+            if (execution != null) execution.vectorQuerySucceeded();
+        } catch (RuntimeException error) {
+            if (execution != null) execution.vectorQueryFailed(error);
+            throw error;
+        }
+        if (execution != null) execution.addVectorCandidates(hits == null ? 0 : hits.size());
+        var allowed = new java.util.HashSet<>(docIds);
+        List<Document> byDocId = hits == null ? List.of() : hits.stream()
+                .filter(d -> allowed.contains(d.getMetadata().get("docId"))).toList();
+        if (execution != null) execution.addVectorDocIdAccepted(byDocId.size());
+        List<Document> accepted = byDocId.stream().filter(d -> chunkEvidence.containsKey(d.getId())).toList();
+        if (execution != null) execution.addVectorAccepted(accepted.size());
+        return accepted;
+    }
+
+    public List<String> listPaperIds() {
+        return listPaperResources().stream().filter(PaperResource::retrievable).map(PaperResource::docId).toList();
+    }
+
+    public EvidenceChunk getEvidence(String docId, String chunkId) {
+        requirePaper(docId);
+        EvidenceChunk evidence = chunkEvidence.get(chunkId);
+        return evidence != null && docId.equals(evidence.docId()) ? evidence : null;
+    }
+
+    public boolean hasPaper(String docId) {
+        return listPaperResources().stream()
+                .anyMatch(resource -> resource.docId().equals(docId) && resource.retrievable());
+    }
+
+    private void requirePaper(String docId) {
+        if (docId == null || !docId.matches("[0-9a-f]{8}")) {
+            throw new IllegalArgumentException("Invalid paper ID");
+        }
+        DocumentInfo info = documentRegistry.get(docId);
+        if (info == null || info.fileName() == null || !info.fileName().toLowerCase(Locale.ROOT).endsWith(".pdf")
+                || paperFileStore.find(docId).isEmpty()) {
+            throw new IllegalArgumentException("Paper does not exist or its original PDF is unavailable");
+        }
+    }
+
+    private static Integer pageNumber(Object value) {
+        if (value instanceof Number number) return number.intValue();
+        if (value instanceof String string) {
+            try { return Integer.parseInt(string); } catch (NumberFormatException ignored) { return null; }
+        }
+        return null;
     }
 
     /**
@@ -274,7 +473,11 @@ public class RagService {
             File vecFile = new File(vectorStoreFile);
             File regFile = new File(documentRegistryFile);
             File contentFile = new File(documentContentFile);
-            for (File f : List.of(vecFile, regFile, contentFile)) {
+            File evidenceFile = new File(chunkEvidenceFile);
+            List<File> files = vectorStore instanceof SimpleVectorStore
+                    ? List.of(vecFile, regFile, contentFile, evidenceFile)
+                    : List.of(regFile, contentFile, evidenceFile);
+            for (File f : files) {
                 File parent = f.getParentFile();
                 if (parent != null && !parent.exists()) {
                     parent.mkdirs();
@@ -293,12 +496,14 @@ public class RagService {
             // 保存文档内容（用于预览）
             objectMapper.writerWithDefaultPrettyPrinter()
                     .writeValue(contentFile, documentContents);
+            objectMapper.writerWithDefaultPrettyPrinter().writeValue(evidenceFile, chunkEvidence);
 
             log.debug("RAG 数据已持久化: {} 个文档, {} 个向量块",
                     documentRegistry.size(),
                     documentRegistry.values().stream().mapToInt(DocumentInfo::chunkCount).sum());
         } catch (Exception e) {
             log.error("RAG 数据持久化失败: {}", e.getMessage(), e);
+            throw new IllegalStateException("RAG metadata persistence failed", e);
         }
     }
 
@@ -414,7 +619,7 @@ public class RagService {
         String lowerName = fileName != null ? fileName.toLowerCase() : "";
 
         if (lowerName.endsWith(".pdf")) {
-            return loadPdf(file);
+            throw new IllegalStateException("PDF must be loaded from retained storage");
         }
 
         // 文本文件：TXT、MD、JSON、XML、Java 等
@@ -429,17 +634,7 @@ public class RagService {
      * 注意：PagePdfDocumentReader 接受 Spring Resource，绝对路径需用 FileSystemResource 包装，
      * 否则会被当作 classpath resource 导致 FileNotFoundException。
      */
-    private List<Document> loadPdf(MultipartFile file) throws IOException {
-        java.io.File tempFile = java.io.File.createTempFile("rag-", ".pdf");
-        try {
-            // 用 Files.copy 写入临时文件（比 MultipartFile.transferTo 更可靠）
-            try (var in = file.getInputStream()) {
-                java.nio.file.Files.copy(in, tempFile.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
-            }
-            PagePdfDocumentReader reader = new PagePdfDocumentReader(new org.springframework.core.io.FileSystemResource(tempFile));
-            return reader.get();
-        } finally {
-            tempFile.delete();
-        }
+    private List<Document> loadPdf(Path pdfPath) {
+        return new PagePdfDocumentReader(new org.springframework.core.io.FileSystemResource(pdfPath)).get();
     }
 }

@@ -1,5 +1,11 @@
 # spring-harness
 
+## Current demo: Research Literature Analysis Agent
+
+This fork uses spring-harness as a Java AI Agent foundation. The verified demo covers two-PDF isolated retrieval, ReAct paper search, page/chunk citation lookup, SQLite plus Qdrant semantic memory, and a read-only arXiv MCP search tool. The original framework features below remain as a code guide; they are not all enabled in the research demo.
+
+On Windows, prepare an ignored `.env` from `.env.example`, run `docker compose -f compose.qdrant.yml up -d`, then `./start-backend.ps1` and `./start-frontend.ps1` (backend: `127.0.0.1:8081`, frontend: `http://localhost:5175`). An existing `.env` with `SERVER_PORT=8080` must be updated to `8081`, or use `-Port 8081` for the backend and `-BackendPort 8081` for the frontend without editing `.env`. Both scripts check their ports; the frontend also checks backend health. To enable arXiv MCP, pre-pull `ghcr.io/cyanheads/arxiv-mcp-server:1.8.0` and use `./start-backend.ps1 -EnableResearchMcp`. See the [Chinese demo guide](README.zh.md) and [measured evaluation](docs/final-evaluation.md).
+
 A full-stack AI Agent development framework based on **Spring AI Alibaba** (Alibaba Cloud Bailian / Tongyi Qianwen DashScope), with direct access in China and no proxy required.
 
 > English | [中文文档](./README.zh.md)

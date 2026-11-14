@@ -8,7 +8,7 @@
       <input
         v-model="localModel"
         class="task-model-input"
-        placeholder="模型（默认 agnes-2.0-flash）"
+        placeholder="模型（默认 qwen-plus）"
       />
       <button class="task-submit-btn" :disabled="submitting" @click="onSubmit">
         {{ submitting ? '提交中...' : '🚀 提交任务' }}

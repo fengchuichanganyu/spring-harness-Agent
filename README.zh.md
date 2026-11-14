@@ -1,5 +1,25 @@
 # spring-harness
 
+## 当前演示项目：智能科研文献分析 Agent
+
+本仓库以 spring-harness 为底座，实现了多论文 PDF 范围检索、ReAct 科研检索工具、带页码与 chunkId 的引用回查、SQLite + Qdrant 语义长期记忆，以及只读 arXiv MCP 论文元数据搜索。技术主线是 **Java 17 / Spring Boot / Spring AI Alibaba / Qdrant / Vue 3**。以下原框架功能说明保留作代码导航；默认启用状态以本节、启动脚本和配置文件为准。
+
+首页「智能科研 Agent」通过 `POST /api/assistant/agent/stream` 提问。未指定论文时，后端默认允许检索全部有效 PDF；指定论文时，检索范围固定为这些 ID。模型按需调用本地检索或只读 arXiv MCP，也可以直接回答。普通论文问题采用一次范围过滤召回与一次 Rerank；明确逐篇综合分析时使用有预算的分批覆盖检索。逐篇研究任务由后端计算 `complete/partial/failed`、已完成与未覆盖数量。PDF 引用经原文块身份回查，但**引用来源已校验不等于结论正确或语义蕴含验证**。
+
+统一调用链见 [统一入口架构](docs/unified-agent.md)。
+
+### Windows 11 快速演示
+
+1. 从 `.env.example` 准备本地 `.env`，填写有效的 `DASHSCOPE_API_KEY`；不要提交 `.env`。
+2. 运行 `docker compose -f compose.qdrant.yml up -d`，然后运行 `.\start-backend.ps1`。项目默认后端 `127.0.0.1:8081`；如果已有 `.env` 仍写 `SERVER_PORT=8080`，请将该配置项改为 `8081`，或本次运行使用 `.\start-backend.ps1 -Port 8081`。脚本会检查端口和本机 Qdrant，不会结束占用端口的进程。需要公开 arXiv 搜索时，先 `docker pull ghcr.io/cyanheads/arxiv-mcp-server:1.8.0`，再用 `.\start-backend.ps1 -EnableResearchMcp` 启动。两种模式都默认关闭自动记忆抽取和代码沙箱。
+3. 运行 `.\start-frontend.ps1`，访问 `http://localhost:5175`。脚本先检查 5175 端口及后端健康状态，Vite 将 `/chat`、`/rag`、`/api` 代理到 `.env` 中的 `SERVER_PORT`（默认 8081）。使用上一条 `-Port 8081` 临时覆盖时，前端也使用 `.\start-frontend.ps1 -BackendPort 8081`。
+   后端默认只监听 `127.0.0.1`，因为当前单用户演示版的文档和记忆接口没有多用户鉴权；仅在已配置访问控制的部署中设置 `SERVER_ADDRESS` 对外开放。
+4. 在首页「智能科研 Agent」上传 PDF，可直接询问全库，也可勾选任意数量 PDF 限定检索范围。查看工具轨迹、报告与证据回查。公开演示可使用 `src/test/resources/rag-eval/` 中的**合成测试 PDF**；它们不是正式发表的论文。
+
+关键接口：`POST /rag/documents` 上传、`POST /api/assistant/agent/stream` 统一对话、`GET /rag/papers/{docId}/chunks/{chunkId}` 证据回查。旧 `/api/research/analyze` 接口仅用于兼容。`GET/POST /api/memory` 管理长期记忆。
+
+完整的实测条件、原始耗时及能力边界见 [最终评测](docs/final-evaluation.md)；[Qdrant 部署](docs/qdrant-rag.md)、[长期记忆](docs/semantic-memory.md)、[MCP 启动](docs/research-mcp.md)分别说明单项操作。PSE、投资类工具和代码沙箱属于原项目可选模块，**不属于当前科研 Demo 的验收主链路**。
+
 基于 **Spring AI Alibaba**（阿里云百炼 / 通义千问 DashScope）的全栈 AI Agent 开发框架，国内直连、无需代理。
 
 > [English](./README.md) | 中文文档

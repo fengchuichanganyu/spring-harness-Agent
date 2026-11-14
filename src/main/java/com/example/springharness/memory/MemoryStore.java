@@ -127,7 +127,7 @@ public class MemoryStore {
             ps.setInt(8, item.getAccessCount());
             ps.executeUpdate();
         } catch (SQLException e) {
-            log.warn("新增记忆失败: {}", e.getMessage());
+            throw new IllegalStateException("SQLite memory insert failed", e);
         }
     }
 
@@ -149,7 +149,7 @@ public class MemoryStore {
             ps.setString(7, item.getId());
             ps.executeUpdate();
         } catch (SQLException e) {
-            log.warn("更新记忆失败: {}", e.getMessage());
+            throw new IllegalStateException("SQLite memory update failed", e);
         }
     }
 
@@ -185,9 +185,21 @@ public class MemoryStore {
                 }
             }
         } catch (SQLException e) {
-            log.warn("查找记忆失败: {}", e.getMessage());
+            throw new IllegalStateException("SQLite memory lookup failed", e);
         }
         return null;
+    }
+
+    public MemoryItem findById(String id) {
+        try (Connection c = openConnection();
+             PreparedStatement ps = c.prepareStatement("SELECT * FROM memory_items WHERE id = ? LIMIT 1")) {
+            ps.setString(1, id);
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next() ? mapRow(rs) : null;
+            }
+        } catch (SQLException e) {
+            throw new IllegalStateException("SQLite memory lookup by ID failed", e);
+        }
     }
 
     /** 全文检索：query 词对 content/keywords 做 LIKE 匹配，按命中数与更新时间排序 */
@@ -271,7 +283,7 @@ public class MemoryStore {
                 result.add(mapRow(rs));
             }
         } catch (SQLException e) {
-            log.warn("加载全部记忆失败: {}", e.getMessage());
+            throw new IllegalStateException("SQLite memory list failed", e);
         }
         return result;
     }
@@ -298,7 +310,7 @@ public class MemoryStore {
             ps.setString(1, id);
             ps.executeUpdate();
         } catch (SQLException e) {
-            log.warn("删除记忆 [{}] 失败: {}", id, e.getMessage());
+            throw new IllegalStateException("SQLite memory delete failed for id=" + id, e);
         }
     }
 
@@ -308,7 +320,7 @@ public class MemoryStore {
              Statement st = c.createStatement()) {
             st.execute("DELETE FROM memory_items");
         } catch (SQLException e) {
-            log.warn("清空记忆失败: {}", e.getMessage());
+            throw new IllegalStateException("SQLite memory clear failed", e);
         }
     }
 

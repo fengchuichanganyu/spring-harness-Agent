@@ -51,6 +51,18 @@
             <artifactId>spring-ai-pdf-document-reader</artifactId>
             <version>1.1.2</version>
         </dependency>
+        <!-- Qdrant vector store; use the same Spring AI version as the existing modules. -->
+        <dependency>
+            <groupId>org.springframework.ai</groupId>
+            <artifactId>spring-ai-qdrant-store</artifactId>
+            <version>1.1.2</version>
+        </dependency>
+        <!-- QdrantClient public API exposes ManagedChannel at compile time. -->
+        <dependency>
+            <groupId>io.grpc</groupId>
+            <artifactId>grpc-api</artifactId>
+            <version>1.65.1</version>
+        </dependency>
 
         <!-- MCP 客户端：连接外部 MCP 服务器，动态获取工具 -->
         <dependency>

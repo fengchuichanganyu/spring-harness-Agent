@@ -8,6 +8,11 @@ import org.springframework.test.util.ReflectionTestUtils;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -81,6 +86,139 @@ class MemoryServiceTest {
     void countReflectsStoredItems() {
         assertThat(service.count()).isZero();
         add("fact", "记忆条目", List.of());
+        assertThat(service.count()).isEqualTo(1);
+    }
+
+    @Test
+    void injectedContextHasLengthLimit() {
+        for (int i = 0; i < 8; i++) {
+            add("preference", "语言偏好" + "中文".repeat(150) + i, List.of("语言"));
+        }
+        String context = service.buildMemoryContext("语言偏好是什么");
+        assertThat(context).isNotEmpty().hasSizeLessThanOrEqualTo(800)
+                .contains("never cite it as evidence for paper facts");
+    }
+
+    @Test
+    void exactDuplicateKeepsCanonicalRecordFields() {
+        add("fact", "用户希望被称为 gyl", List.of("gyl"));
+        MemoryItem original = store.listAll().get(0);
+        long before = System.currentTimeMillis();
+
+        MemoryItem saved = service.remember("preference", "用户希望被称为 gyl");
+
+        assertThat(service.count()).isEqualTo(1);
+        assertThat(saved.getId()).isEqualTo(original.getId());
+        assertThat(saved.getCategory()).isEqualTo("fact");
+        assertThat(saved.getContent()).isEqualTo("用户希望被称为 gyl");
+        assertThat(saved.getKeywords()).containsExactly("gyl");
+        assertThat(saved.getSource()).isEqualTo("test");
+        assertThat(saved.getUpdatedAt()).isGreaterThanOrEqualTo(before);
+    }
+
+    @Test
+    void nfcEquivalentDuplicateKeepsCanonicalRecord() {
+        add("preference", "用户希望被称为 José", List.of());
+        MemoryItem original = store.listAll().get(0);
+
+        MemoryItem saved = service.remember("preference", "用户希望被称为 José");
+
+        assertThat(service.count()).isEqualTo(1);
+        assertThat(saved.getId()).isEqualTo(original.getId());
+        assertThat(saved.getContent()).isEqualTo("用户希望被称为 José");
+    }
+
+    @Test
+    void whitespaceEquivalentDuplicateKeepsCanonicalRecord() {
+        add("preference", "用户希望被称为　　gyl", List.of());
+        MemoryItem original = store.listAll().get(0);
+
+        MemoryItem saved = service.remember("preference", "用户希望被称为 gyl");
+
+        assertThat(service.count()).isEqualTo(1);
+        assertThat(saved.getId()).isEqualTo(original.getId());
+        assertThat(saved.getContent()).isEqualTo("用户希望被称为　　gyl");
+    }
+
+    @Test
+    void nbspPaddingIsEquivalentToPlainSpaces() {
+        add("preference", " 用户希望被称为 gyl ", List.of());
+        MemoryItem original = store.listAll().get(0);
+
+        MemoryItem saved = service.remember("preference", " 用户希望被称为 gyl ");
+
+        assertThat(service.count()).isEqualTo(1);
+        assertThat(saved.getId()).isEqualTo(original.getId());
+        assertThat(saved.getContent()).isEqualTo(" 用户希望被称为 gyl ");
+    }
+
+    @Test
+    void ideographicSpacePaddingIsEquivalentToPlainSpaces() {
+        add("preference", "　用户希望被称为 gyl　", List.of());
+        MemoryItem original = store.listAll().get(0);
+
+        MemoryItem saved = service.remember("preference", "用户希望被称为 gyl");
+
+        assertThat(service.count()).isEqualTo(1);
+        assertThat(saved.getId()).isEqualTo(original.getId());
+        assertThat(saved.getContent()).isEqualTo("　用户希望被称为 gyl　");
+    }
+
+    @Test
+    void internalUnicodeWhitespaceCollapsesForComparison() {
+        add("preference", "用户希望被称为 　gyl", List.of());
+        MemoryItem original = store.listAll().get(0);
+
+        MemoryItem saved = service.remember("preference", "用户希望被称为 gyl");
+
+        assertThat(service.count()).isEqualTo(1);
+        assertThat(saved.getId()).isEqualTo(original.getId());
+        assertThat(saved.getContent()).isEqualTo("用户希望被称为 　gyl");
+    }
+
+    @Test
+    void caseAndPunctuationRemainDistinct() {
+        service.remember("preference", "用户希望被称为 gyl");
+        service.remember("preference", "用户希望被称为 GYL");
+        service.remember("preference", "用户希望被称为 gyl。");
+
+        assertThat(service.count()).isEqualTo(3);
+    }
+
+    @Test
+    void semanticallySimilarTextsAreNotMerged() {
+        service.remember("fact", "我是gyl");
+        service.remember("preference", "用户希望被称为 gyl");
+        service.remember("fact", "gyl");
+        service.remember("preference", "用户姓名为gyl");
+
+        assertThat(service.count()).isEqualTo(4);
+        assertThat(service.listAll()).extracting(MemoryItem::getContent)
+                .containsExactlyInAnyOrder("我是gyl", "用户希望被称为 gyl", "gyl", "用户姓名为gyl");
+    }
+
+    @Test
+    void concurrentExactSavesKeepOneRow() throws Exception {
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        CountDownLatch start = new CountDownLatch(1);
+        try {
+            Future<?> first = pool.submit(() -> {
+                start.await();
+                service.remember("preference", "用户希望被称为 gyl");
+                return null;
+            });
+            Future<?> second = pool.submit(() -> {
+                start.await();
+                service.remember("preference", "用户希望被称为 gyl");
+                return null;
+            });
+            start.countDown();
+            first.get(10, TimeUnit.SECONDS);
+            second.get(10, TimeUnit.SECONDS);
+        } finally {
+            pool.shutdownNow();
+        }
+
         assertThat(service.count()).isEqualTo(1);
     }
 }
