@@ -95,6 +95,15 @@ server:
 rag:
   vector-store: ${RAG_VECTOR_STORE:qdrant}
   embedding-dimensions: ${RAG_EMBEDDING_DIMENSIONS:1024}
+  chunk:
+    max-tokens: ${RAG_CHUNK_MAX_TOKENS:800}
+    min-chars: ${RAG_CHUNK_MIN_CHARS:100}
+    overlap-chars: ${RAG_CHUNK_OVERLAP_CHARS:60}
+  query-rewrite:
+    enabled: ${RAG_QUERY_REWRITE_ENABLED:true}
+    # 默认关闭 LLM 改写（走零成本规则清洗与指代补全）；设为 true 后多轮模糊指代将调用 LLM 改写
+    llm-enabled: ${RAG_QUERY_REWRITE_LLM_ENABLED:false}
+    model: ${RAG_QUERY_REWRITE_MODEL:}
   qdrant:
     host: ${QDRANT_HOST:127.0.0.1}
     grpc-port: ${QDRANT_GRPC_PORT:6334}

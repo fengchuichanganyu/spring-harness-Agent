@@ -122,10 +122,13 @@ public class RagConfig {
     }
 
     /**
-     * 段落切分器：按空行分段，适用于 PDF、DOC 等按段落组织的文档。
+     * 段落切分器：按空行分段并支持滑动窗口重叠，适用于 PDF、DOC 等按段落组织的文档。
      */
     @Bean
-    public ParagraphTextSplitter paragraphTextSplitter() {
-        return new ParagraphTextSplitter();
+    public ParagraphTextSplitter paragraphTextSplitter(
+            @Value("${rag.chunk.max-tokens:800}") int maxChunkTokens,
+            @Value("${rag.chunk.min-chars:100}") int minChunkChars,
+            @Value("${rag.chunk.overlap-chars:60}") int overlapChars) {
+        return new ParagraphTextSplitter(maxChunkTokens, minChunkChars, overlapChars);
     }
 }

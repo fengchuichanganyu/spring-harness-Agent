@@ -6,6 +6,7 @@ import com.example.springharness.pse.McpToolProvider;
 import com.example.springharness.pse.TokenUsage;
 import com.example.springharness.rag.EvidenceChunk;
 import com.example.springharness.rag.PaperSearchService;
+import com.example.springharness.rag.QueryRewriter;
 import com.example.springharness.rag.RagService;
 import com.example.springharness.rag.ResearchReportValidator;
 import com.example.springharness.tool.SearchPapersTool;
@@ -16,6 +17,7 @@ import org.springframework.ai.chat.messages.Message;
 import org.springframework.ai.chat.messages.UserMessage;
 import org.springframework.ai.tool.ToolCallback;
 import org.springframework.ai.tool.function.FunctionToolCallback;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -100,21 +102,36 @@ public class UnifiedResearchAgentService {
     private final RagService rag;
     private final McpToolProvider mcp;
     private final MemoryService memory;
+    private final QueryRewriter queryRewriter;
     private final ResearchReportValidator validator;
 
     public UnifiedResearchAgentService(ReActAgentService react, PaperSearchService search,
                                        RagService rag, McpToolProvider mcp) {
-        this(react, search, rag, mcp, null);
+        this(react, search, rag, mcp, null, (QueryRewriter) null);
+    }
+
+    public UnifiedResearchAgentService(ReActAgentService react, PaperSearchService search,
+                                       RagService rag, McpToolProvider mcp, MemoryService memory) {
+        this(react, search, rag, mcp, memory, (QueryRewriter) null);
     }
 
     @Autowired
     public UnifiedResearchAgentService(ReActAgentService react, PaperSearchService search,
-                                       RagService rag, McpToolProvider mcp, MemoryService memory) {
+                                       RagService rag, McpToolProvider mcp, MemoryService memory,
+                                       ObjectProvider<QueryRewriter> queryRewriterProvider) {
+        this(react, search, rag, mcp, memory,
+                queryRewriterProvider == null ? null : queryRewriterProvider.getIfAvailable());
+    }
+
+    public UnifiedResearchAgentService(ReActAgentService react, PaperSearchService search,
+                                       RagService rag, McpToolProvider mcp, MemoryService memory,
+                                       QueryRewriter queryRewriter) {
         this.react = react;
         this.search = search;
         this.rag = rag;
         this.mcp = mcp;
         this.memory = memory;
+        this.queryRewriter = queryRewriter;
         this.validator = new ResearchReportValidator(rag);
     }
 
@@ -253,11 +270,13 @@ public class UnifiedResearchAgentService {
             }
         }
         List<Message> history = readHistory(request.history());
+        String model = request.model() == null || request.model().isBlank() ? "qwen-plus" : request.model();
+        String rewriteHint = buildRewriteHint(request.question(), history, model);
         String prompt = PROMPT + CONCEPT_PROMPT + resourceSnapshot(resources, scope, ids)
+                + rewriteHint
                 + (arxivAvailable ? "" : "本轮没有可用的 arXiv 工具，不得声称进行了外部搜索。")
                 + (memory != null && memory.isEnabled() ? "" : "本轮长期记忆不可用，不得声称已查询或保存。")
                 + (!memoryConsent ? "本轮没有获准写入记忆，不得声称已保存。" : "");
-        String model = request.model() == null || request.model().isBlank() ? "qwen-plus" : request.model();
         ReActAgentService.ReActResult modelResult;
         if (memoryConsent && memory != null && memory.isEnabled()) {
             // The first model turn must call the request-bound save tool; later turns are unconstrained.
@@ -397,6 +416,18 @@ public class UnifiedResearchAgentService {
         boolean priorPaper = history.stream().anyMatch(message -> message.getText() != null
                 && message.getText().matches("(?is).*(论文|文献|arxiv|pdf).*"));
         return priorPaper && question.matches("(?s).*(刚才那篇|上述研究|这个论文|它的实验|该论文).*" );
+    }
+
+    private String buildRewriteHint(String question, List<Message> history, String model) {
+        if (queryRewriter == null || !queryRewriter.isEnabled() || history.isEmpty()) {
+            return "";
+        }
+        QueryRewriter.RewriteResult rewritten = queryRewriter.rewriteWithHistory(question, history, model);
+        if (!rewritten.changed() || "rule-clean".equals(rewritten.mode())) {
+            return "";
+        }
+        return "\n【多轮指代改写参考（" + rewritten.mode() + "）】建议优先用于工具检索的明确主题："
+                + rewritten.rewrittenQuery() + "（仅供参考，不替代原问题意图）。\n";
     }
 
     private static String stripModelStatus(String draft) {

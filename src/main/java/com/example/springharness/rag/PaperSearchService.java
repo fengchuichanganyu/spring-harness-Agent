@@ -33,9 +33,10 @@ public class PaperSearchService {
         docIds = resolveScope(docIds);
         if (docIds.isEmpty()) return List.of();
         validate(query, docIds, topK);
+        String effectiveQuery = QueryRewriter.normalizeForSearch(query);
         // One Qdrant filter and one rerank for focused questions, regardless of paper count.
-        List<Document> candidates = ragService.searchPapers(query, docIds, Math.min(60, Math.max(12, topK * 4)));
-        return rank(query, docIds, candidates, topK, false);
+        List<Document> candidates = ragService.searchPapers(effectiveQuery, docIds, Math.min(60, Math.max(12, topK * 4)));
+        return rank(effectiveQuery, docIds, candidates, topK, false);
     }
 
     public List<String> resolveScope(List<String> requested) {
@@ -54,17 +55,18 @@ public class PaperSearchService {
     public List<PaperResults> searchCoverage(String query, List<String> batchIds, int perPaperK) {
         validate(query, batchIds, perPaperK);
         if (batchIds.size() > 5) throw new IllegalArgumentException("Coverage batch must contain at most five papers");
+        String effectiveQuery = QueryRewriter.normalizeForSearch(query);
         List<Document> candidates = new ArrayList<>();
         Set<String> seen = new HashSet<>();
         for (String id : batchIds) {
             for (String facet : List.of("摘要 背景 研究动机 主要贡献 方法 网络结构",
                     "实验设置 数据集 实验结果 消融分析 结论 局限性")) {
-                for (Document document : ragService.searchPaper(query + " " + facet, id, Math.max(2, perPaperK))) {
+                for (Document document : ragService.searchPaper(effectiveQuery + " " + facet, id, Math.max(2, perPaperK))) {
                     if (seen.add(document.getId())) candidates.add(document);
                 }
             }
         }
-        return rank(query, batchIds, candidates, batchIds.size() * perPaperK, true);
+        return rank(effectiveQuery, batchIds, candidates, batchIds.size() * perPaperK, true);
     }
 
     private static void validate(String query, List<String> ids, int topK) {

@@ -2,6 +2,7 @@ package com.example.springharness.tool;
 
 import com.alibaba.cloud.ai.model.RerankModel;
 import com.alibaba.cloud.ai.model.RerankRequest;
+import com.example.springharness.rag.QueryRewriter;
 import com.example.springharness.rag.RagService;
 import com.fasterxml.jackson.annotation.JsonClassDescription;
 import com.fasterxml.jackson.annotation.JsonInclude;
@@ -75,7 +76,7 @@ public class RagSearchTool implements Function<RagSearchTool.Request, RagSearchT
     @Override
     public Response apply(Request request) {
         long start = System.currentTimeMillis();
-        String query = request.query() != null ? request.query().trim() : "";
+        String query = request.query() != null ? QueryRewriter.normalizeForSearch(request.query()) : "";
         if (query.isBlank()) {
             return new Response(List.of(), 0, "rerank");
         }

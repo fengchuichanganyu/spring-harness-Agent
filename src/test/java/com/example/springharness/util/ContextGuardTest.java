@@ -38,6 +38,46 @@ class ContextGuardTest {
         assertThat(ContextGuard.truncateToolOutput(null)).isEmpty();
     }
 
+    @Test
+    void truncatePreservesHeadAndTailConclusionsOnLineBoundaries() {
+        String header = "HEADER_SUMMARY: Paper benchmark results\n";
+        String body = "intermediate log line with verbose metrics\n".repeat(250);
+        String tail = "\nFINAL_CONCLUSION: Accuracy reached 95.4% with zero regression.";
+        String full = header + body + tail;
+
+        String cut = ContextGuard.truncateToolOutput(full);
+
+        assertThat(cut.length()).isLessThan(full.length());
+        assertThat(cut).startsWith(header);
+        assertThat(cut).contains("已保留首尾内容");
+        assertThat(cut).endsWith(tail);
+    }
+
+    @Test
+    void trimFoldingRetainsEvidenceIdsAndTailResult() {
+        List<Message> msgs = new ArrayList<>();
+        msgs.add(new UserMessage("系统提示"));
+        msgs.add(new UserMessage("对比两篇论文的实验结果"));
+        var call = new AssistantMessage.ToolCall("c1", "function", "search_papers", "{\"query\":\"实验结果\"}");
+        msgs.add(AssistantMessage.builder().content("检索第一篇论文").toolCalls(List.of(call)).build());
+        String verboseToolOutput = "前文背景信息 ".repeat(60)
+                + "[docId=a1b2c3d4;pageNumber=5;chunkId=chk_9981] arXiv:2611.15945v1 "
+                + "中间冗余数据 ".repeat(200)
+                + "最终结论：实验准确率提升 3.2%。";
+        msgs.add(ToolResponseMessage.builder().responses(
+                List.of(new ToolResponseMessage.ToolResponse("c1", "search_papers", verboseToolOutput))).build());
+        msgs.add(new AssistantMessage("当前正在分析最新一轮结果"));
+
+        ContextGuard.trimMessages(msgs, 1200);
+
+        String folded = msgs.stream().map(Message::getText).filter(t -> t != null && t.contains("早期工具执行记录"))
+                .findFirst().orElse("");
+        assertThat(folded).contains("docId=a1b2c3d4");
+        assertThat(folded).contains("chunkId=chk_9981");
+        assertThat(folded).contains("arXiv:2611.15945v1");
+        assertThat(folded).contains("最终结论：实验准确率提升 3.2%");
+    }
+
     // ==================== estimateMessageChars ====================
 
     @Test

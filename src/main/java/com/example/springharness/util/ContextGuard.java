@@ -21,8 +21,18 @@ import java.util.List;
  */
 public final class ContextGuard {
 
-    /** 单次工具输出最大字符数 */
+    /** 单次工具输出最大字符数（超过后采用首尾保留策略：头 70% + 尾 30%） */
     public static final int MAX_TOOL_OUTPUT_CHARS = 8000;
+
+    /** 单次工具输出截断时的头部保留比例（尾部保留剩余比例，防止末尾结论/报错被一刀切丢） */
+    private static final double HEAD_KEEP_RATIO = 0.7;
+
+    /** 截断对齐换行符的最大回退/前探窗口 */
+    private static final int LINE_ALIGN_WINDOW = 200;
+
+    /** 轻量折叠时提取关键证据指纹的正则（docId / chunkId / arXiv 编号） */
+    private static final java.util.regex.Pattern EVIDENCE_ID_PATTERN = java.util.regex.Pattern.compile(
+            "(?i)(?:docId=[0-9a-f]{8}|chunkId=[A-Za-z0-9_-]{4,64}|arXiv:[0-9]{4}\\.[0-9]{4,5}(?:v\\d+)?)");
 
     /** 消息历史总字符阈值（按真实消息开销估算），超过则裁剪 */
     public static final int MAX_HISTORY_CHARS = 40000;
@@ -47,14 +57,38 @@ public final class ContextGuard {
     private ContextGuard() {}
 
     /**
-     * 截断单次工具输出。超过阈值时保留头部并标注截断信息。
+     * 截断单次工具输出。超过阈值时采用「首尾保留 + 换行对齐」策略：
+     * 保留头部约 70%（背景/结构）与尾部约 30%（最终结论/报错堆栈），中间标注省略字符数。
      */
     public static String truncateToolOutput(String output) {
         if (output == null) return "";
         if (output.length() <= MAX_TOOL_OUTPUT_CHARS) return output;
-        return output.substring(0, MAX_TOOL_OUTPUT_CHARS)
-                + "\n...[输出过长，已截断 " + (output.length() - MAX_TOOL_OUTPUT_CHARS)
-                + " 字符，共 " + output.length() + " 字符]...";
+
+        int headBudget = (int) (MAX_TOOL_OUTPUT_CHARS * HEAD_KEEP_RATIO);
+        int tailBudget = MAX_TOOL_OUTPUT_CHARS - headBudget;
+
+        int headEnd = alignHeadToNewline(output, headBudget);
+        int tailStart = alignTailToNewline(output, output.length() - tailBudget);
+        if (tailStart <= headEnd) {
+            headEnd = headBudget;
+            tailStart = output.length() - tailBudget;
+        }
+        int omitted = tailStart - headEnd;
+        return output.substring(0, headEnd)
+                + "\n...[输出过长，已截断 " + omitted + " 字符，共 " + output.length() + " 字符，已保留首尾内容]...\n"
+                + output.substring(tailStart);
+    }
+
+    private static int alignHeadToNewline(String text, int target) {
+        int min = Math.max(0, target - LINE_ALIGN_WINDOW);
+        int nl = text.lastIndexOf('\n', target);
+        return nl > min ? nl : target;
+    }
+
+    private static int alignTailToNewline(String text, int target) {
+        int max = Math.min(text.length(), target + LINE_ALIGN_WINDOW);
+        int nl = text.indexOf('\n', target);
+        return (nl >= 0 && nl < max) ? nl + 1 : target;
     }
 
     /**
@@ -161,20 +195,26 @@ public final class ContextGuard {
         return true;
     }
 
-    /** 轻量折叠：保留工具名 + 截断的参数/结论 + 思考，零 LLM 调用 */
+    /** 轻量折叠：保留工具名 + 参数 + 首尾结论 + 关键证据指纹（docId/chunkId/arXiv），零 LLM 调用 */
     private static String buildLightSummary(List<Message> roundTrip) {
         StringBuilder sb = new StringBuilder(SUMMARY_PREFIX);
+        java.util.LinkedHashSet<String> evidenceIds = new java.util.LinkedHashSet<>();
         for (Message m : roundTrip) {
-            appendMessageSummary(sb, m);
+            appendMessageSummary(sb, m, evidenceIds);
+        }
+        if (!evidenceIds.isEmpty()) {
+            sb.append("\n- 保留证据指纹: ")
+                    .append(String.join(", ", evidenceIds.stream().limit(12).toList()));
         }
         return sb.toString();
     }
 
-    /** 把单条消息折叠成一行摘要 */
-    private static void appendMessageSummary(StringBuilder sb, Message msg) {
+    /** 把单条消息折叠成结构化摘要行，并提取证据指纹 */
+    private static void appendMessageSummary(StringBuilder sb, Message msg, java.util.Set<String> evidenceIds) {
         if (msg instanceof AssistantMessage am) {
             String text = am.getText();
             if (text != null && !text.isBlank()) {
+                collectEvidenceIds(text, evidenceIds);
                 sb.append("\n- 思考: ").append(truncate(text, 240));
             }
             if (am.getToolCalls() != null) {
@@ -187,13 +227,31 @@ public final class ContextGuard {
             if (trm.getResponses() != null) {
                 for (ToolResponseMessage.ToolResponse tr : trm.getResponses()) {
                     String name = tr.name() != null ? tr.name() : "tool";
+                    String data = tr.responseData();
+                    collectEvidenceIds(data, evidenceIds);
                     sb.append("\n  → ").append(name).append(": ")
-                            .append(truncate(tr.responseData(), 240));
+                            .append(truncateHeadTail(data, 160, 80));
                 }
             }
         } else {
+            collectEvidenceIds(msg.getText(), evidenceIds);
             sb.append("\n- ").append(truncate(msg.getText(), 240));
         }
+    }
+
+    private static void collectEvidenceIds(String text, java.util.Set<String> target) {
+        if (text == null || text.isBlank() || target.size() >= 12) return;
+        var matcher = EVIDENCE_ID_PATTERN.matcher(text);
+        while (matcher.find() && target.size() < 12) {
+            target.add(matcher.group());
+        }
+    }
+
+    /** 首尾紧凑摘要：兼顾开头结构与末尾结论 */
+    private static String truncateHeadTail(String s, int headMax, int tailMax) {
+        if (s == null) return "";
+        if (s.length() <= headMax + tailMax) return s;
+        return s.substring(0, headMax) + " … " + s.substring(s.length() - tailMax);
     }
 
     /** 截断字符串，超过 max 保留头部并加省略号 */
