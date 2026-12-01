@@ -6,6 +6,13 @@
 
 首页「智能科研 Agent」通过 `POST /api/assistant/agent/stream` 提问。未指定论文时，后端默认允许检索全部有效 PDF；指定论文时，检索范围固定为这些 ID。模型按需调用本地检索或只读 arXiv MCP，也可以直接回答。普通论文问题采用一次范围过滤召回与一次 Rerank；明确逐篇综合分析时使用有预算的分批覆盖检索。逐篇研究任务由后端计算 `complete/partial/failed`、已完成与未覆盖数量。PDF 引用经原文块身份回查，但**引用来源已校验不等于结论正确或语义蕴含验证**。
 
+### 核心工程增强（V1.1）
+
+- **可配置 Chunk Overlap 切分**（`ParagraphTextSplitter`）：支持 `rag.chunk.max-tokens`（默认 `800`）、`min-chars`（默认 `100`）、`overlap-chars`（默认 `60`，约 10%–15% 重叠），自动对齐英文单词边界并清理前导孤立标点，防止相邻切片边界语义断裂。
+- **Query Rewrite 查询预处理与多轮指代消解**（`QueryRewriter`）：检索与 Rerank 前自动做 Unicode NFC 规范化及口语前后缀清理；多轮模糊指代默认零成本规则补全历史实体/主题，支持通过 `RAG_QUERY_REWRITE_LLM_ENABLED=true` 开启 LLM 改写并在异常时自动降级。
+- **首尾保留截断与证据指纹折叠**（`ContextGuard`）：单次工具输出超长时保留头部 70% + 尾部 30%（对齐换行符），避免丢失末尾结论或报错信息；历史轻量折叠同步保留首尾结论并提取 `docId` / `chunkId` / `arXiv` 证据指纹（可选 `CONTEXT_SUMMARY_ENABLED=true` 开启 LLM 语义摘要）。
+- **自动化测试基线**：`mvn test` 共发现 183 项 JUnit 5 / Mockito 测试，**179 项核心链路测试全部通过**（4 项依赖外部服务的集成/付费评测默认跳过）。
+
 统一调用链见 [统一入口架构](docs/unified-agent.md)。
 
 ### Windows 11 快速演示

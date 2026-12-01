@@ -2,7 +2,14 @@
 
 ## Current demo: Research Literature Analysis Agent
 
-This fork uses spring-harness as a Java AI Agent foundation. The verified demo covers two-PDF isolated retrieval, ReAct paper search, page/chunk citation lookup, SQLite plus Qdrant semantic memory, and a read-only arXiv MCP search tool. The original framework features below remain as a code guide; they are not all enabled in the research demo.
+This fork uses spring-harness as a Java AI Agent foundation. The verified demo covers multi-PDF scoped retrieval, ReAct paper search, page/chunk citation verification, SQLite plus Qdrant semantic memory, and a read-only arXiv MCP search tool. The original framework features below remain as a code guide; they are not all enabled in the research demo.
+
+### Key Engineering Highlights (V1.1)
+
+- **Configurable Chunk Overlap (`ParagraphTextSplitter`)**: Supports `rag.chunk.max-tokens` (`800`), `min-chars` (`100`), and `overlap-chars` (`60`, ~10%–15% sliding window) with ASCII word-boundary alignment and leading punctuation cleanup to preserve cross-chunk continuity.
+- **Query Preprocessing & Multi-Turn Rewrite (`QueryRewriter`)**: Applies Unicode NFC normalization and conversational filler stripping prior to vector search and reranking; resolves multi-turn coreferences via zero-cost history entity enrichment by default, with optional LLM rewriting (`RAG_QUERY_REWRITE_LLM_ENABLED=true`) and automatic fallback.
+- **Head-Tail Truncation & Evidence-Preserving Folding (`ContextGuard`)**: Retains head 70% + tail 30% aligned to line breaks on oversized tool outputs to preserve trailing conclusions/errors; lightweight history folding preserves head/tail results and retains `docId` / `chunkId` / `arXiv` evidence identifiers (optional LLM summarization via `CONTEXT_SUMMARY_ENABLED=true`).
+- **Automated Verification**: `mvn test` discovers 183 JUnit 5 / Mockito tests with **179 core-pipeline tests passing** (4 paid/external integration evaluations skipped by default).
 
 On Windows, prepare an ignored `.env` from `.env.example`, run `docker compose -f compose.qdrant.yml up -d`, then `./start-backend.ps1` and `./start-frontend.ps1` (backend: `127.0.0.1:8081`, frontend: `http://localhost:5175`). An existing `.env` with `SERVER_PORT=8080` must be updated to `8081`, or use `-Port 8081` for the backend and `-BackendPort 8081` for the frontend without editing `.env`. Both scripts check their ports; the frontend also checks backend health. To enable arXiv MCP, pre-pull `ghcr.io/cyanheads/arxiv-mcp-server:1.8.0` and use `./start-backend.ps1 -EnableResearchMcp`. See the [Chinese demo guide](README.zh.md) and [measured evaluation](docs/final-evaluation.md).
 
