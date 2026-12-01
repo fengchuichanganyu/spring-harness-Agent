@@ -11,7 +11,11 @@
 - **可配置 Chunk Overlap 切分**（`ParagraphTextSplitter`）：支持 `rag.chunk.max-tokens`（默认 `800`）、`min-chars`（默认 `100`）、`overlap-chars`（默认 `60`，约 10%–15% 重叠），自动对齐英文单词边界并清理前导孤立标点，防止相邻切片边界语义断裂。
 - **Query Rewrite 查询预处理与多轮指代消解**（`QueryRewriter`）：检索与 Rerank 前自动做 Unicode NFC 规范化及口语前后缀清理；多轮模糊指代默认零成本规则补全历史实体/主题，支持通过 `RAG_QUERY_REWRITE_LLM_ENABLED=true` 开启 LLM 改写并在异常时自动降级。
 - **首尾保留截断与证据指纹折叠**（`ContextGuard`）：单次工具输出超长时保留头部 70% + 尾部 30%（对齐换行符），避免丢失末尾结论或报错信息；历史轻量折叠同步保留首尾结论并提取 `docId` / `chunkId` / `arXiv` 证据指纹（可选 `CONTEXT_SUMMARY_ENABLED=true` 开启 LLM 语义摘要）。
-- **自动化测试基线**：`mvn test` 共发现 183 项 JUnit 5 / Mockito 测试，**179 项核心链路测试全部通过**（4 项依赖外部服务的集成/付费评测默认跳过）。
+- **自动化测试基线**：`mvn test` 共发现 184 项 JUnit 5 / Mockito 测试，**179 项核心链路测试全部通过**（5 项依赖外部服务的集成/基准评测默认跳过）。
+- **V1.1 端到端实测对照**（两篇公开论文 *Attention Is All You Need* + *BERT*，176 块 / 20 道固定基准题，详见 [最终评测](docs/final-evaluation.md)）：
+  - **RAG 检索**：引入 60 字符 Overlap + Query Rewrite 后，纯向量 `Recall@1` 由 `65.0%` → `75.0%`、`Recall@3` 由 `80.0%` → `100.0%`、`MRR` 由 `0.767` → `0.858`；叠加 DashScope Rerank 后 **`Recall@1` 达 `95.0%`（19/20）、`MRR` 达 `0.975`**，向量检索 P50/P95 为 `95ms / 127ms`，证据身份回查 `100%`（20/20）；
+  - **上下文压缩**：8 轮超长工具输出实测总字符由 `115,705` 压降至 `32,427`（**降低 `72.0%`**），末尾结论保留率由旧版 `0/8` 提升至 **`8/8`（100%）**；
+  - **记忆门控**：20 条混合科研对话样本实测过滤 **`90.0%`** 无意义抽取调用。
 
 统一调用链见 [统一入口架构](docs/unified-agent.md)。
 

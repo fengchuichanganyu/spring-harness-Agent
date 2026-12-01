@@ -44,4 +44,29 @@ Get-FileHash target/rag-eval/attention-is-all-you-need.pdf -Algorithm SHA256
 
 哈希匹配上文记录后，执行 `./scripts/evaluate-rag.ps1 -IncludePublicPaper`。两种评测都**会产生少量付费 Embedding/Rerank 调用**，脚本不会自动高频重试。常规 `mvn test` 跳过付费评测类；其余测试使用 Mock 或本地 Qdrant。
 
+---
+
+## V1.1 端到端优化对照评测（2026-12-01）
+
+在同机环境（Windows 11 / Java 17 / Qdrant 1.14.1 / DashScope `qwen3.7-text-embedding` & `qwen3.7-text-rerank`）下，基于两篇公开顶会论文 **Attention Is All You Need**（`arXiv:1706.03762`）与 **BERT**（`arXiv:1810.04805`），共切分 **176 个块**，构造 **20 道固定基准问题**（各 10 题，覆盖口语化表达与多轮模糊指代），由 `AgentOptimizationBenchmarkTest`（`RUN_BENCHMARK=true`）输出原始逐题报告至 `target/benchmark-report.json`。
+
+### 1. RAG 检索 A/B 对照（2 篇论文 / 176 块 / 20 题）
+
+| 实验组 | 配置 | Recall@1 | Recall@3 | MRR | 向量检索 P50 / P95 | Rerank P50 / avg | 引用可回查 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Baseline（优化前） | `overlap=0` + 原始问句 + 纯向量 | 13/20 (65.0%) | 16/20 (80.0%) | 0.767 | 92 ms / 119 ms | — | 20/20 |
+| + Overlap & Query Rewrite | `overlap=60` + 规则清洗/指代补全 + 纯向量 | 15/20 (75.0%) | 20/20 (100.0%) | 0.858 | 95 ms / 127 ms | — | 20/20 |
+| Full Pipeline（+ Rerank） | `overlap=60` + Query Rewrite + DashScope Rerank | **19/20 (95.0%)** | **20/20 (100.0%)** | **0.975** | 95 ms / 127 ms | 188 ms / 246 ms | **20/20** |
+
+> 说明：Recall@1 较 Baseline 提升 **+30.0 个百分点**（65% → 95%），Recall@3 提升 **+20.0 个百分点**（80% → 100%），MRR 从 **0.767 提升至 0.975**。样本规模为 2 篇论文 20 题，用于验证本系统优化方向的有效性，不外推为任意语料库的通用准确率。
+
+### 2. ContextGuard 8 轮长链路上下文压缩实测
+
+- **上下文体积压降**：8 轮超长工具输出累计 `115,705` 字符 → 压缩至 `32,427` 字符（**压降 72.0%**，稳定控制在 40,000 字符安全预算内）。
+- **末尾结论保留率**：旧版仅保留头部截断为 **0/8（0%）** → 新版首尾 70%/30% 换行对齐截断为 **8/8（100%）**。
+
+### 3. MemoryExtractor 信号词门控实测
+
+- 20 条混合科研对话样本（18 条普通文献问答/闲聊 + 2 条个人偏好/研究目标）：仅 2 条触发 LLM 抽取，**实测过滤 90.0% 无意义抽取开销**。
+
 此项目的简历可写内容见 [简历与面试笔记](resume-project.md)。
